@@ -13,11 +13,6 @@ import { INCOMPLETE_REQUEST, REPLY_READY, needYou, repliesReady } from "../share
 import { alwaysLabel } from "../control/journey"; // one "Always" wording, the control panel's
 const bridge = window.familiar as GlassBridge;
 
-// Round-3 model fields (docs: UX round 3 §9). Read as optional so the Glass renders models from
-// before and after the hub adds them; every one is absent-safe.
-type EntryR3 = EntryView & { cut?: boolean; refused?: string };
-type TrackerR3 = TrackerLine & { cost?: string };
-
 type Rect = [number, number, number, number];
 interface Layout {
   scr: [number, number];
@@ -62,9 +57,9 @@ marked.use({
       try {
         // Guessing an unlabelled fence's language is the slow part (71 ms per push on a 12k reply):
         // while the reply streams it stays plain, and is highlighted once when it completes.
-        html = l && hljs.getLanguage(l) ? hljs.highlight(text, { language: l }).value : guessLanguage ? hljs.highlightAuto(text).value : escapeHtml(text);
+        html = l && hljs.getLanguage(l) ? hljs.highlight(text, { language: l }).value : guessLanguage ? hljs.highlightAuto(text).value : esc(text);
       } catch {
-        html = escapeHtml(text);
+        html = esc(text);
       }
       return `<pre class="code"><code class="hljs">${html}</code></pre>`;
     },
@@ -406,7 +401,7 @@ const STATE_GLYPH: Record<string, string> = { ok: "✓ ", warn: "! ", error: "�
 const STATUS_ICON: Record<string, string> = { running: "◌", approval: "!", error: "✗", idle: "", new: "…" };
 
 function attr(o: unknown) {
-  return escapeAttr(JSON.stringify(o));
+  return esc(JSON.stringify(o));
 }
 
 // What a pane last got, compared before writing: reading innerHTML back serialises the DOM, and its
@@ -639,7 +634,7 @@ function entryHtml(e: EntryView, d: ThreadDetail, pinned: boolean): string {
       return `<div class="tool-line" data-act="${attr({ type: "tool", id: e.id })}"><span class="ti ${e.status}">${e.status === "unknown" ? "?" : icon}</span> <b>${esc(e.name ?? "tool")}</b> <span class="tsum">${esc(e.text)}</span>${e.status === "unknown" ? '<span class="outcome-unknown">Outcome unknown — check the folder before resending</span>' : ""}</div>${e.expanded && e.output ? `<div class="tout-veil"><pre class="tout">${diffHtml(e.output)}</pre></div>` : ""}`;
     }
     case "approval":
-      return approvalCard(e as EntryR3, d, pinned);
+      return approvalCard(e, d, pinned);
     case "notice":
       return `<div class="notice">${esc(e.text)}</div>`;
   }
@@ -648,7 +643,7 @@ function entryHtml(e: EntryView, d: ThreadDetail, pinned: boolean): string {
 // An approval card says where (the zone), what (the agent's title and request) and what approving does,
 // with Deny always beside it. Only the pinned card, the one the Approve key acts on, offers a way to
 // approve, and only once its whole request has been in view. "Always" is given only in the control panel.
-function approvalCard(e: EntryR3, d: ThreadDetail, pinned: boolean): string {
+function approvalCard(e: EntryView, d: ThreadDetail, pinned: boolean): string {
   const pending = e.approval === "pending";
   const preview = approvalPreview(e.text, e.expanded, pending);
   const agent = agentLabel(d.agent);
@@ -817,7 +812,7 @@ function renderTracker(lines: TrackerLine[]) {
   setHtml(els.lines, lines
     .map(
       (l) => `<div class="tl st-${l.status}" data-act="${attr({ type: "select", id: l.id })}">
-        <div class="tl-h"><span class="ag ag-${l.agent}">${AGENT_ICON[l.agent]}</span> ${esc(l.title)} <span class="s">${esc([l.project, l.progress, (l as TrackerR3).cost].filter(Boolean).join(" · "))}</span></div>
+        <div class="tl-h"><span class="ag ag-${l.agent}">${AGENT_ICON[l.agent]}</span> ${esc(l.title)} <span class="s">${esc([l.project, l.progress, l.cost].filter(Boolean).join(" · "))}</span></div>
         <div class="tl-a">${esc(l.activity)}</div></div>`,
     )
     .join(""));
@@ -1097,13 +1092,7 @@ const NO_TAGS = ["img", "svg", "picture", "video", "audio", "source", "track", "
   "dialog", "input", "button", "form", "select", "option", "textarea", "details", "summary"];
 const NO_ATTR = ["style", "id", "name", "hidden", "open", "popover", "popovertarget", "background", "src", "srcset"];
 function esc(s: string) {
-  return escapeHtml(s ?? "");
-}
-function escapeHtml(s: string) {
-  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-}
-function escapeAttr(s: string) {
-  return escapeHtml(s);
+  return (s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
 function approvalText(a: string | undefined, agent: string) {
   return { approved: "Approved", always: alwaysLabel(agent).done, denied: "Denied", expired: "Request expired. The agent no longer waits for this; send a message to retry." }[a ?? ""] ?? "";

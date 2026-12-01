@@ -21,7 +21,7 @@ function Tracker.Init()
   frame:SetMovable(true)
   frame:SetResizable(true)
   frame:SetClampedToScreen(true)
-  if frame.SetResizeBounds then frame:SetResizeBounds(160, 60, 600, 600) else frame:SetMinResize(160, 60) end
+  frame:SetResizeBounds(160, 60, 600, 600)
 
   local header = CreateFrame("Frame", nil, frame)
   header:SetPoint("TOPLEFT", 4, -3)

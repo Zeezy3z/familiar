@@ -506,8 +506,7 @@ function UI.SetFocusMode(on)
       tracker = ns.Tracker.IsShown() and true or false }
   end
   UI.focusMode = on
-  if frame.SetResizeBounds then frame:SetResizeBounds(on and 324 or 560, on and 300 or 340, 1600, 1100)
-  else frame:SetMinResize(on and 324 or 560, on and 300 or 340) end
+  frame:SetResizeBounds(on and 324 or 560, on and 300 or 340, 1600, 1100)
   for _, item in ipairs(chrome) do item:SetShown(not on) end
   if questMenu then questMenu:Hide() end
   listPane:SetShown(not on and not UI.logCollapsed)
@@ -586,7 +585,7 @@ function UI.Init()
   frame:SetMovable(true)
   frame:SetResizable(true)
   frame:SetClampedToScreen(true)
-  if frame.SetResizeBounds then frame:SetResizeBounds(560, 340, 1600, 1100) else frame:SetMinResize(560, 340) end
+  frame:SetResizeBounds(560, 340, 1600, 1100)
   frame:EnableMouse(true)
   frame:EnableMouseWheel(true)
   frame:SetScript("OnMouseWheel", ns.Guard("window wheel", function(_, delta)
