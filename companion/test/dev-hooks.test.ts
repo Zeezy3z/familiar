@@ -33,7 +33,7 @@ describe("dev hooks", () => {
     close = () => hooks.close();
     const { port, token } = hooks;
     expect(token).toMatch(/^[0-9a-f]{48}$/);
-    expect(fs.readFileSync(devTokenFile(port), "utf8")).toBe(token); // where e2e.mjs / demo-events.mjs read it
+    expect(fs.readFileSync(devTokenFile(port), "utf8")).toBe(token); // where e2e.mjs reads it
     const host = `127.0.0.1:${port}`;
     const refused: Record<string, string>[] = [
       { host }, // no token

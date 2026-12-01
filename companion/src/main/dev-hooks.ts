@@ -31,7 +31,7 @@ export function devEnabled(env: NodeJS.ProcessEnv = process.env, dist: string = 
   return env.FAMILIAR_DEV === "1" && !distributed(false, dist);
 }
 
-/** Where a running hook server leaves its token for scripts/e2e.mjs and demo-events.mjs. */
+/** Where a running hook server leaves its token for scripts/e2e.mjs. */
 export function devTokenFile(port: number): string {
   return path.join(os.tmpdir(), `familiar-dev-${port}.token`);
 }

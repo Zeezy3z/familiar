@@ -1182,34 +1182,9 @@ function applyLoginItem() {
     // name installed or not, so an installed Familiar takes over a source run's entry.
     const args = PACKAGED ? ["--background"] : [path.resolve(ROOT), "--background"];
     app.setLoginItemSettings({ openAtLogin: cfg.launchAtLogin, path: process.execPath, args, name: "Familiar" });
-    removeLegacyLoginItem();
   } catch (e) {
     log("[login-item] " + e);
   }
-}
-
-/** Earlier builds registered under Electron's generic "electron.app.Electron". Remove that entry —
- * but only when it launches this Familiar, since other Electron apps can use the same name. */
-function removeLegacyLoginItem() {
-  if (process.platform !== "win32") return;
-  const { execFileSync } = require("node:child_process") as typeof import("node:child_process");
-  const RUN = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-  const OLD = "electron.app.Electron";
-  let value = "";
-  try {
-    value = execFileSync("reg", ["query", RUN, "/v", OLD], { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
-  } catch {
-    return; // no such entry
-  }
-  if (!value.toLowerCase().includes(path.resolve(ROOT).toLowerCase())) return;
-  for (const key of [RUN, "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"]) {
-    try {
-      execFileSync("reg", ["delete", key, "/v", OLD, "/f"], { windowsHide: true, stdio: "ignore" });
-    } catch {
-      /* not there */
-    }
-  }
-  log(`[login-item] removed the old "${OLD}" startup entry`);
 }
 
 const sameFolder = (a: string, b: string) => path.resolve(a).replace(/[\\/]+$/, "").toLowerCase() === path.resolve(b).replace(/[\\/]+$/, "").toLowerCase();
