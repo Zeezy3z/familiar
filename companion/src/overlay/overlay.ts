@@ -717,7 +717,7 @@ function welcomeHead(d: WelcomeModel): { expr: Expr; big: string; sub: string } 
   const link = d.linkedChar ? esc(d.linkedChar) : "the game";
   if (!d.linked) return { expr: "puzzled", big: "I can't see the game yet.", sub: "Waiting for the game link. Familiar on your PC says what it sees (tray → Open Familiar)." };
   if (!d.backends.some((b) => b.ready)) return { expr: "puzzled", big: "Well met.", sub: "No familiar is ready yet. Open Familiar from the tray icon on your PC to sign in." };
-  if (d.counts.total === 0) return { expr: "asleep", big: "No quests yet.", sub: "Wake me with + Claude or + Codex, or ask a question with + Chat." };
+  if (d.counts.total === 0) return { expr: "asleep", big: "No quests yet.", sub: "Wake me with + Quest, or ask a question with + Chat." };
   if (d.counts.approval > 0) return { expr: "asking", big: "Well met.", sub: `Linked to ${link} · ${needYou(d.counts.approval)}.` };
   if (d.counts.running > 0) return { expr: "working", big: "Well met.", sub: `Linked to ${link} · ${d.counts.running} working.` };
   return { expr: "idle", big: "Well met.", sub: `Linked to ${link}.` };

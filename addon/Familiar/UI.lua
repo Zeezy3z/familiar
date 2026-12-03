@@ -108,48 +108,77 @@ end
 -- Familiar checks approve against real input on the PC: the Approve key registered in the control
 -- panel. Slash commands can't be checked and never approve (deny / stop still work). "send" and
 -- "newQuest" stay here in the game.
-function UI.Key(k, src)
+function UI.Key(k, src, arg)
   if k == "send" then return UI.Submit() end
   if k == "newQuest" then return UI.NewQuest() end
-  if k == "newClaude" or k == "newCodex" or k == "newChat" or k == "back" then UI.SetFocusMode(false) end
+  if k == "new" or k == "newClaude" or k == "newCodex" or k == "newChat" or k == "back" then UI.SetFocusMode(false) end
   if (k == "next" or k == "prev") and editBox and editBox:GetText() ~= "" then UI.CheckDraftTarget() end
   -- Context travels with the decision itself; a queued layout may still describe the old view.
-  ns.Send({ t = "key", k = k, src = src or "button", view = UI.focusMode and "focus" or "full" }, true)
+  local msg = { t = "key", k = k, src = src or "button", view = UI.focusMode and "focus" or "full" }
+  if arg ~= nil then msg.a = arg end
+  ns.Send(msg, true)
 end
 
--- "+ Quest": the familiars a new quest can start with (Familiar's new-quest keys), limited to the
--- ones switched on in the last saved status. One familiar: start at once; more: a small menu.
-local NEW_QUEST = { { id = "claude", key = "newClaude", label = "Claude Code" }, { id = "codex", key = "newCodex", label = "Codex" } }
+-- "+ Quest": built dynamically from FamiliarSyncData.providers (including enabled ACP familiars),
+-- falling back to Claude Code and Codex. One familiar: start at once; more: a small menu.
+local PROVIDER_LABELS = { claude = "Claude Code", codex = "Codex", hermes = "Hermes", grok = "Grok Build" }
+local PROVIDER_KEYS = { claude = "newClaude", codex = "newCodex" }
+local DEFAULT_FAMILIARS = {
+  { id = "claude", key = "newClaude", label = "Claude Code" },
+  { id = "codex", key = "newCodex", label = "Codex" },
+}
+local function familiarEntry(id)
+  local label = PROVIDER_LABELS[id] or (id:sub(1, 1):upper() .. id:sub(2))
+  local k = PROVIDER_KEYS[id]
+  if k then return { id = id, key = k, label = label } end
+  return { id = id, key = "new", arg = id, label = label }
+end
 local function newQuestFamiliars()
   local on = type(FamiliarSyncData) == "table" and type(FamiliarSyncData.providers) == "table" and FamiliarSyncData.providers
-  local list = {}
-  for _, f in ipairs(NEW_QUEST) do
-    local ok = not on
-    for _, id in ipairs(on or {}) do if id == f.id then ok = true end end
-    if ok then list[#list + 1] = f end
+  if not on or #on == 0 then return DEFAULT_FAMILIARS end
+  local list, seen = {}, {}
+  for _, id in ipairs(on) do
+    if type(id) == "string" and id ~= "" and not seen[id] then
+      seen[id] = true
+      list[#list + 1] = familiarEntry(id)
+    end
   end
-  return #list > 0 and list or NEW_QUEST
+  return #list > 0 and list or DEFAULT_FAMILIARS
+end
+local function questMenuButton(i)
+  local b = questMenu.buttons[i]
+  if b then return b end
+  b = CreateFrame("Button", nil, questMenu, "UIPanelButtonTemplate")
+  b:SetSize(112, 22)
+  b:SetScript("OnClick", function(self)
+    questMenu:Hide()
+    UI.Key(self.key, "button", self.arg)
+  end)
+  questMenu.buttons[i] = b
+  return b
 end
 
 function UI.NewQuest()
   local list = newQuestFamiliars()
   if #list == 1 or not questMenu then
     if questMenu then questMenu:Hide() end
-    return UI.Key(list[1].key)
+    return UI.Key(list[1].key, "button", list[1].arg)
   end
   if questMenu:IsShown() then return questMenu:Hide() end
-  local shown = {}
-  for _, f in ipairs(list) do shown[f.key] = true end
-  local n = 0
-  for _, b in ipairs(questMenu.buttons) do
-    b:SetShown(shown[b.key] == true)
-    if shown[b.key] then
-      b:ClearAllPoints()
-      b:SetPoint("TOPLEFT", 6, -6 - n * 24)
-      n = n + 1
-    end
+  for i, f in ipairs(list) do
+    local b = questMenuButton(i)
+    b:SetText(f.label)
+    b.id = f.id
+    b.key = f.key
+    b.arg = f.arg
+    b:ClearAllPoints()
+    b:SetPoint("TOPLEFT", 6, -6 - (i - 1) * 24)
+    b:SetShown(true)
   end
-  questMenu:SetHeight(12 + n * 24)
+  for i = #list + 1, #questMenu.buttons do
+    questMenu.buttons[i]:SetShown(false)
+  end
+  questMenu:SetHeight(12 + #list * 24)
   questMenu:Show()
 end
 
@@ -643,16 +672,12 @@ function UI.Init()
   questMenu:SetSize(124, 60)
   questMenu:SetPoint("TOPLEFT", newQuest, "BOTTOMLEFT", 0, -2)
   questMenu.buttons = {}
-  for _, f in ipairs(NEW_QUEST) do
-    local b = CreateFrame("Button", nil, questMenu, "UIPanelButtonTemplate")
-    b:SetSize(112, 22)
+  for i, f in ipairs(DEFAULT_FAMILIARS) do
+    local b = questMenuButton(i)
     b:SetText(f.label)
+    b.id = f.id
     b.key = f.key
-    b:SetScript("OnClick", function()
-      questMenu:Hide()
-      UI.Key(f.key)
-    end)
-    questMenu.buttons[#questMenu.buttons + 1] = b
+    b.arg = f.arg
   end
   questMenu:Hide()
   UI.questMenu = questMenu

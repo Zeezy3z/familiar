@@ -52,8 +52,8 @@ function geometry(top) {
     layout: {
       scr: [W, fy + U(WIN_H) + 26 + LABEL_H], px: PX, panel: true, native: false, drag: false, combat: false, ui: true,
       rowH: Math.round(16 * PX * 100) / 100,
-      list: r(19, 59, 220, 336), detail: r(255, 59, 446, 260), status: r(148, 404, 198, 22),
-      keys: { approve: r(354, 404, 72, 22), stop: r(566, 404, 56, 22), mode: r(564, 28, 64, 22) },
+      list: r(19, 59, 220, 336), detail: r(255, 59, 446, 260), status: r(104, 404, 394, 22),
+      keys: { stop: r(566, 404, 56, 22) },
       tracker: [tx + U(6), ty + U(20), U(TRACKER_W - 12), U(TRACKER_H - 26)],
     },
     trackerFrame: [tx, ty, U(TRACKER_W), U(TRACKER_H)],
@@ -63,10 +63,10 @@ function geometry(top) {
 
 // ---- stand-in chrome: window frame, buttons, composer, tracker frame, backdrop, PREVIEW label ----
 const BUTTONS = [ // [text, x, y, w, key]  (UI.lua anchors, UI units from the window's top-left)
-  ["+ Claude", 16, 28, 80], ["+ Codex", 100, 28, 80], ["+ Chat", 184, 28, 64], ["Back", 252, 28, 60],
-  ["Model", 496, 28, 64], ["Mode", 564, 28, 64, "mode"], ["Text", 632, 28, 54],
-  ["Log", 14, 404, 62], ["Focus", 80, 404, 62],
-  ["Approve", 354, 404, 72, "approve"], ["Deny", 430, 404, 56, "approve"], ["Always", 490, 404, 64, "approve"], ["Stop", 566, 404, 56, "stop"], ["Send", 626, 404, 64],
+  ["+ Quest", 16, 28, 80], ["+ Chat", 100, 28, 64], ["Back", 168, 28, 60],
+  ["Model", 622, 28, 64],
+  ["Full", 14, 404, 82],
+  ["Deny", 506, 404, 56, "approve"], ["Stop", 566, 404, 56, "stop"], ["Send", 626, 404, 64],
 ];
 const CSS = `
 #media-stage { position:absolute; inset:0; z-index:0; overflow:hidden;
@@ -248,6 +248,7 @@ async function glassScene(page, name, top) {
     const p = window.preview;
     Object.assign(p.model, patch);
     p.model.detail = { ...p.model.detail, ...detail };
+    p.emit("approve", { byClick: false, key: "F9" });
     p.emit("layout", layout);
     p.emit("model", { ...p.model });
   }, { html: stageHtml(g, s), layout: g.layout, patch: s.patch, detail: s.detail });
@@ -364,10 +365,15 @@ async function recordGif(browser) {
     await wait(2700);
     await push((p) => { p.model.toasts = []; });
     await wait(1200);
-    // Approve through the Glass's click path.
+    // Approve via the registered Approve key (or click if click-approval is enabled).
     await page.evaluate(() => {
-      const d = document.getElementById("detail").getBoundingClientRect(), b = document.querySelector(".btn.ok").getBoundingClientRect();
-      window.preview.emit("input", { t: "click", r: "detail", x: (b.left + b.width / 2 - d.left) / d.width, y: (b.top + b.height / 2 - d.top) / d.height, b: "L" });
+      const ok = document.querySelector(".card.pending .btns .btn.ok");
+      if (ok) {
+        const d = document.getElementById("detail").getBoundingClientRect(), b = ok.getBoundingClientRect();
+        window.preview.emit("input", { t: "click", r: "detail", x: (b.left + b.width / 2 - d.left) / d.width, y: (b.top + b.height / 2 - d.top) / d.height, b: "L" });
+      } else {
+        window.familiar.action({ type: "decide", thread: window.preview.model.detail.id, requestId: "gif", decision: "allow" });
+      }
     });
     await settle(page);
     await keys(false, true);

@@ -2530,7 +2530,7 @@ describe("physical corroboration (any addon can forge strip messages)", () => {
     for (const [i, input] of [
       { command: "x".repeat(200001) }, { reason: "Read a fixture" },
       { command: "read fixture", availableDecisions: ["decline"] },
-      { command: "read fixture", extension: "synthetic-private-marker", availableDecisions: ["accept", "cancel"] },
+      { command: "read fixture", privateExtension: "synthetic-private-marker", availableDecisions: ["accept", "cancel"] },
     ].entries()) {
       const card = request(i + 2, input);
       expect(card).toMatchObject({ incomplete: true, canAlways: false });
@@ -2539,6 +2539,14 @@ describe("physical corroboration (any addon can forge strip messages)", () => {
       expect(hub.decide(id, card.requestId, "deny", "panel").ok).toBe(true);
       expect(respond).toHaveBeenLastCalledWith(i + 2, { decision: i === 3 ? "cancel" : "decline" });
     }
+    // Benign unknown upstream fields route to desktop review (cut: true, full includes fields) instead of failing closed.
+    const benign = request(8, { command: "read fixture", timeoutMs: 30_000, availableDecisions: ["accept", "acceptForSession", "decline"] });
+    expect(benign).toMatchObject({ cut: true, canAlways: false });
+    expect(benign.incomplete).toBeUndefined();
+    expect(benign.full).toContain('"timeoutMs": 30000');
+    expect(hub.decide(id, benign.requestId, "allow", "game").ok).toBe(false);
+    expect(hub.decide(id, benign.requestId, "allow", "panel").ok).toBe(true);
+    expect(respond).toHaveBeenLastCalledWith(8, { decision: "accept" });
     const short = request(6, { command: "read fixture", cwd: "fixture" });
     expect(short).toMatchObject({ detail: "read fixture\nin fixture", canAlways: true });
     expect(hub.decide(id, short.requestId, "allow", "game").ok).toBe(true);
@@ -2546,7 +2554,23 @@ describe("physical corroboration (any addon can forge strip messages)", () => {
     const noRefusal = request(7, { command: "read fixture", availableDecisions: ["accept"] });
     expect(hub.decide(id, noRefusal.requestId, "deny", "panel").ok).toBe(true);
     expect(respondError).toHaveBeenCalledWith(7, expect.any(String));
-    expect(respond).toHaveBeenCalledTimes(6);
+    expect(respond).toHaveBeenCalledTimes(7);
+  });
+
+  it("preserves panel-only full text (e.g. Claude standing-rule JSON) without forcing cut: true", async () => {
+    await hub.quick("claude", "@familiar standing rules");
+    const id = hub.view.selected!;
+    const fullWithRules = 'npm test\n\nAlways would apply these rules for this quest:\n[{"type":"addRules"}]';
+    claude.emit({
+      type: "approval", threadId: id, requestId: "rules-1", kind: "tool", title: "Allow Bash?",
+      detail: "npm test\n\n(Always in Familiar on your PC would add 1 standing rule for this quest.)",
+      full: fullWithRules, canAlways: true,
+    });
+    const req = hub.pendingRequests().find((r) => r.requestId === "rules-1")!;
+    expect(req.cut).toBe(false);
+    expect(req.detail).not.toContain('"addRules"');
+    expect(req.full).toBe(fullWithRules);
+    expect(hub.decide(id, "rules-1", "allow", "game").ok).toBe(true);
   });
 
   it("a cut request is never approved from the game, even with proof; the control panel approves it whole", async () => {

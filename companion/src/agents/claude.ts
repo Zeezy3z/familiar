@@ -14,6 +14,7 @@ import {
   ChatOptions,
   Decision,
   Emitter,
+  FULL_CAP,
   HistoryEntry,
   Mode,
   StartOptions,
@@ -647,9 +648,17 @@ export class ClaudeBackend implements AgentBackend {
         const plan = Object.keys(input).every(k => k === "plan") ? String(input.plan ?? "") : JSON.stringify(input, null, 2);
         text = approvalText(truncatePreview(plan, 4000), plan);
       } else if (!opts?.suppressAlwaysAllowRule && opts?.suggestions?.length) {
-        pending.suggestions = opts.suggestions.map((rule: any) => ({ ...rule, destination: "session" }));
-        const rules = "\n\nAlways would apply these rules for this quest:\n" + JSON.stringify(pending.suggestions, null, 2);
-        text = approvalText(truncatePreview(text.detail + rules, 4000), describe(Infinity, Infinity) + rules);
+        const mapped = opts.suggestions.map((rule: any) => ({ ...rule, destination: "session" }));
+        const rules = "\n\nAlways would apply these rules for this quest:\n" + JSON.stringify(mapped, null, 2);
+        const fullWithRules = describe(Infinity, Infinity) + rules;
+        if (fullWithRules.length <= FULL_CAP) {
+          pending.suggestions = mapped;
+          const n = mapped.length;
+          const summary = `\n\n(Always in Familiar on your PC would add ${n} standing ${n === 1 ? "rule" : "rules"} for this quest.)`;
+          // Keep raw standing-rule JSON in panel-only `full` (Always is desktop-only) so in-game
+          // cards stay concise and never hit the 4,000-char `cut` limit because of rule JSON.
+          text = { ...text, detail: text.detail + summary, full: fullWithRules };
+        }
       }
       l.approvals.set(requestId, pending);
       opts?.signal?.addEventListener?.("abort", () => {

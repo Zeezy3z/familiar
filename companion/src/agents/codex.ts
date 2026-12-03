@@ -226,31 +226,90 @@ interface PendingApproval {
   commandDecisions?: Partial<Record<Decision, string>>;
 }
 
-/** Extra protocol fields may describe a different approval or contain provider-private data. Only
- * the known display fields leave the adapter. Unsupported shapes stay deniable. */
-function commandApproval(p: Record<string, any>) {
+const KNOWN_ACTION_KEYS = new Set(["type", "command", "path", "name", "query"]);
+/** Unknown keys whose names indicate security/permission/policy scope changes or private/secret data
+ * still fail closed to deny-only (`incomplete: true`) without exposing their values. */
+const SENSITIVE_FIELD = /(?:permission|policy|amendment|sandbox|network|grant|secret|token|auth|credential|password|private|env|bypass|escalat|elevat|root|writable|fileChange|patch|diff)/i;
+
+function hasSensitiveKey(value: unknown, depth = 0): boolean {
+  if (depth > 4 || !value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((item) => hasSensitiveKey(item, depth + 1));
+  for (const [k, v] of Object.entries(value)) {
+    if (v == null) continue;
+    if (SENSITIVE_FIELD.test(k) || hasSensitiveKey(v, depth + 1)) return true;
+  }
+  return false;
+}
+
+/** Command approval parsing: core fields are validated strictly, sensitive/permission-changing
+ * unknown fields fail closed without leaking values, and benign upstream metadata fields are logged
+ * by name and surfaced cleanly in `full` for desktop review (`cut: true`) rather than breaking
+ * Codex approvals on upstream app-server updates. */
+export function commandApproval(p: Record<string, any>, log?: (s: string) => void) {
   const { threadId, turnId, itemId, approvalId, startedAtMs, command, cwd, reason, commandActions, availableDecisions, ...extra } = p;
   const offers = (choice: string) => availableDecisions == null || (Array.isArray(availableDecisions) && availableDecisions.includes(choice));
-  const validActions = commandActions == null || (Array.isArray(commandActions) && commandActions.every(a =>
-    a && typeof a.type === "string" && Object.entries(a).every(([k, v]) =>
-      ["type", "command", "path", "name", "query"].includes(k) && (v == null || typeof v === "string"))));
-  const known = validActions && [cwd, reason].every(v => v == null || typeof v === "string") &&
-    Object.values(extra).every(v => v == null);
-  const supported = known && typeof command === "string" && !!command.trim() && offers("accept");
+  const nonNullExtras = Object.fromEntries(Object.entries(extra).filter(([, v]) => v != null));
+  const extraKeys = Object.keys(nonNullExtras);
+
+  let actionsMalformed = false;
+  let actionsHaveExtra = false;
+  let actionsSensitive = false;
+  if (commandActions != null) {
+    if (!Array.isArray(commandActions)) {
+      actionsMalformed = true;
+    } else {
+      for (const a of commandActions) {
+        if (!a || typeof a !== "object" || Array.isArray(a) || typeof a.type !== "string") {
+          actionsMalformed = true;
+          break;
+        }
+        for (const [k, v] of Object.entries(a)) {
+          if (v == null) continue;
+          if (KNOWN_ACTION_KEYS.has(k)) {
+            if (typeof v !== "string") actionsMalformed = true;
+          } else {
+            actionsHaveExtra = true;
+            if (SENSITIVE_FIELD.test(k) || hasSensitiveKey(v)) actionsSensitive = true;
+          }
+        }
+      }
+    }
+  }
+
+  const extraSensitive = extraKeys.some((k) => SENSITIVE_FIELD.test(k) || hasSensitiveKey(nonNullExtras[k]));
+  const coreValid = !actionsMalformed && !actionsSensitive && !extraSensitive &&
+    [cwd, reason].every((v) => v == null || typeof v === "string") &&
+    typeof command === "string" && !!command.trim() && offers("accept");
+
   let review: ReturnType<typeof approvalText>;
-  if (supported) {
-    const whole = [command, reason ? `Reason: ${reason}` : "", cwd ? `in ${cwd}` : "",
+  const hasBenignExtras = extraKeys.length > 0 || actionsHaveExtra;
+  if (coreValid) {
+    if (hasBenignExtras) {
+      const names = [...extraKeys, ...(actionsHaveExtra ? ["commandActions.*"] : [])];
+      log?.(`[codex] command approval included unknown metadata field(s): ${names.join(", ")}`);
+    }
+    const base = [command, reason ? `Reason: ${reason}` : "", cwd ? `in ${cwd}` : "",
       commandActions?.length ? JSON.stringify(commandActions, null, 2) : ""].filter(Boolean).join("\n");
-    review = approvalText(truncatePreview(whole, 4000), whole);
+    if (extraKeys.length > 0) {
+      const extraBlock = `\n\nAdditional Codex fields (${extraKeys.join(", ")}):\n${JSON.stringify(nonNullExtras, null, 2)}`;
+      const whole = base + extraBlock;
+      const summary = `${truncatePreview(base, 4000)}\n\n(Additional Codex fields: ${extraKeys.join(", ")} — review in full in Familiar on your PC.)`;
+      review = approvalText(summary, whole);
+    } else if (actionsHaveExtra) {
+      const summary = `${truncatePreview(base, 4000)}\n\n(commandActions included additional Codex fields — review in full in Familiar on your PC.)`;
+      review = approvalText(summary, base);
+    } else {
+      review = approvalText(truncatePreview(base, 4000), base);
+    }
   } else {
     review = { detail: "Codex did not supply a fully supported command and one-time approval option.", cut: true, incomplete: true };
   }
-  const canAccept = supported && !review.incomplete;
+  const canAccept = coreValid && !review.incomplete;
   const decline = offers("decline") ? "decline" : undefined;
   const cancel = offers("cancel") ? "cancel" : undefined;
   return { review, decisions: {
     allow: canAccept ? "accept" : undefined,
-    allowAlways: canAccept && offers("acceptForSession") ? "acceptForSession" : undefined,
+    allowAlways: canAccept && !hasBenignExtras && offers("acceptForSession") ? "acceptForSession" : undefined,
     deny: decline ?? cancel,
     denyAndStop: cancel ?? decline,
   } };
@@ -646,7 +705,7 @@ export class CodexBackend implements AgentBackend {
     }
     switch (method) {
       case "item/commandExecution/requestApproval": {
-        const { review, decisions } = commandApproval(p);
+        const { review, decisions } = commandApproval(p, this.opts.log);
         this.approvals.set(requestId, { rpcId: id, threadId, method, commandDecisions: decisions });
         this.ev.emit({
           type: "approval",

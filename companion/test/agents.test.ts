@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { CodexBackend, prettyCommand } from "../src/agents/codex";
+import { CodexBackend, commandApproval, prettyCommand } from "../src/agents/codex";
 import { AsyncQueue, ClaudeBackend, insideFolder, INSTRUCTIONS_MAX, projectInstructions } from "../src/agents/claude";
 import type { AgentEvent } from "../src/agents/types";
 import { approvalText, editPreview, FULL_CAP, summarizeTool, truncatePreview } from "../src/agents/types";
@@ -22,16 +22,82 @@ describe("display helpers", () => {
       toolUseID: "rule", suggestions: [{ ...rule, destination: "localSettings" }],
     });
     const card = events.find(e => e.type === "approval")!;
-    expect(card.detail).toContain(JSON.stringify([rule], null, 2));
+    // Raw standing-rule JSON stays in panel-only `full`; in-game `detail` gets a concise 1-line summary.
+    expect(card.detail).not.toContain('"addRules"');
+    expect(card.detail).toContain("1 standing rule");
+    expect(card.full).toContain(JSON.stringify([rule], null, 2));
+    expect(card.cut).toBeUndefined();
     expect(card.canAlways).toBe(true);
     claude.respondApproval("q", card.requestId, "allowAlways");
     expect((await grant).updatedPermissions).toEqual([rule]);
+
+    // A ~3.5 KB command with standing rules stays approvable in game (not pushed over the 4,000-char cut limit).
+    const longCmd = "echo " + "a".repeat(3500);
+    const bigRule = { type: "addRules", rules: [{ toolName: "Bash", ruleContent: "b".repeat(800) }], behavior: "allow", destination: "session" };
+    const longGrant = (claude as any).canUseTool((claude as any).live.get("q"), "Bash", { command: longCmd }, {
+      toolUseID: "long-rule", suggestions: [bigRule],
+    });
+    const longCard = events.filter(e => e.type === "approval").at(-1)!;
+    expect(longCard.cut).toBeUndefined();
+    expect(longCard.detail).toContain(longCmd);
+    expect(longCard.detail).not.toContain('"addRules"');
+    expect(longCard.detail).toContain("1 standing rule");
+    expect(longCard.full).toContain(JSON.stringify([bigRule], null, 2));
+    expect(longCard.canAlways).toBe(true);
+    claude.respondApproval("q", longCard.requestId, "allow");
+    expect((await longGrant).behavior).toBe("allow");
     await claude.close("q");
     const codex = new CodexBackend({ log: () => {}, version: "test" });
     codex.on(e => events.push(e));
     (codex as any).byNative.set("native", "q");
     (codex as any).onRequest(3, "item/fileChange/requestApproval", { threadId: "native" });
     expect(events.at(-1)).toMatchObject({ type: "approval", cut: true, incomplete: true, canAlways: false });
+  });
+
+  it("Codex commandApproval surfaces benign unknown upstream fields in full while failing closed on sensitive fields", () => {
+    const logged: string[] = [];
+    const benign = commandApproval({
+      command: "npm test",
+      cwd: "C:\\proj",
+      timeoutMs: 30_000,
+      callId: "call_123",
+      availableDecisions: ["accept", "acceptForSession", "decline"],
+    }, (s) => logged.push(s));
+    expect(benign.review.incomplete).toBeUndefined();
+    expect(benign.review.cut).toBe(true);
+    expect(benign.review.detail).toContain("npm test");
+    expect(benign.review.detail).toContain("timeoutMs, callId");
+    expect(benign.review.full).toContain('"timeoutMs": 30000');
+    expect(benign.review.full).toContain('"callId": "call_123"');
+    expect(benign.decisions.allow).toBe("accept");
+    expect(benign.decisions.allowAlways).toBeUndefined(); // unknown fields never grant Always
+    expect(logged.join("\n")).toContain("timeoutMs, callId");
+    expect(logged.join("\n")).not.toContain("call_123"); // logs names only, never values
+
+    // Benign extra property inside commandActions also stays reviewable on PC.
+    const benignAction = commandApproval({
+      command: "cat a.txt",
+      commandActions: [{ type: "read", path: "a.txt", displayLabel: "config" }],
+      availableDecisions: ["accept", "decline"],
+    });
+    expect(benignAction.review.incomplete).toBeUndefined();
+    expect(benignAction.review.cut).toBe(true);
+    expect(benignAction.decisions.allow).toBe("accept");
+
+    // Sensitive / permission-changing fields still fail closed without exposing values.
+    for (const bad of [
+      { command: "npm test", proposedExecpolicyAmendment: { allow: "secret-rule" } },
+      { command: "npm test", networkApprovalContext: { host: "evil.invalid" } },
+      { command: "npm test", additionalPermissions: { write: "/" } },
+      { command: "npm test", metadata: { authToken: "secret-token-value" } },
+      { command: "npm test", commandActions: [{ type: "read", path: "a.txt", grantRoot: "C:\\" }] },
+    ]) {
+      const r = commandApproval(bad);
+      expect(r.review).toMatchObject({ cut: true, incomplete: true });
+      expect(r.decisions.allow).toBeUndefined();
+      expect(r.decisions.allowAlways).toBeUndefined();
+      expect(JSON.stringify(r.review)).not.toMatch(/secret-rule|evil\.invalid|secret-token-value/);
+    }
   });
   it("displays the edit scope, and only a pending single-choice question accepts an offered answer", async () => {
     const b = new ClaudeBackend({ log: () => {}, version: "test" });

@@ -1289,7 +1289,7 @@ export class Hub {
       t.entries
         .filter((e) => e.kind === "approval" && e.approval === "pending" && e.requestId && !e.options?.length)
         .map((e) => ({ thread: t.id, questTitle: t.title, project: this.projectName(t), agent: agentName(t.agent), agentId: t.agent, requestId: e.requestId!,
-          title: e.title ?? "", detail: e.text, ...(e.cut ? { full: e.full ?? e.text } : {}), cut: !!e.cut,
+          title: e.title ?? "", detail: e.text, ...(e.cut ? { full: e.full ?? e.text } : e.full !== undefined ? { full: e.full } : {}), cut: !!e.cut,
           ...(e.incomplete ? { incomplete: true as const } : {}), canAlways: !!e.canAlways, at: e.at })),
     );
   }
@@ -1767,7 +1767,7 @@ export class Hub {
           text: e.detail,
           canAlways: e.canAlways,
           options: e.options,
-          ...(e.cut ? { cut: true, full: e.full ?? e.detail } : {}),
+          ...(e.cut ? { cut: true, full: e.full ?? e.detail } : e.full !== undefined ? { full: e.full } : {}),
           ...(e.incomplete || (e.cut && e.full === undefined) ? { incomplete: true } : {}),
           approval: "pending",
           at: Date.now(),

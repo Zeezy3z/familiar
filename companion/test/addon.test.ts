@@ -974,30 +974,44 @@ describe("UX round 3: keys, text size, combat, tracker", () => {
     expect(state()).toBe("false:false:Quest only");
   });
 
-  it("+ Quest offers the familiars switched on, and starts at once when there is only one", () => {
-    const keysAfter = (run: string) => {
+  it("+ Quest offers all enabled familiars (including ACP), and starts at once when there is only one", () => {
+    const keyMsgsAfter = (run: string) => {
       const before = messages.length;
       vm.run(run);
       advance(1);
-      return messages.slice(before).filter((m) => m.t === "key").map((m) => m.k);
+      return messages.slice(before).filter((m) => m.t === "key");
     };
+    const keysAfter = (run: string) => keyMsgsAfter(run).map((m) => m.k);
     vm.run(`NS.UI.SetFocusMode(false) NS.UI.Show() FamiliarSyncData = { generatedAt = GetServerTime(), acked = {}, providers = { "claude", "codex" } }`);
     expect(vm.run(`return tostring(NS.UI.keys.newClaude) .. tostring(NS.UI.keys.newCodex)`)).toBe("nilnil"); // one button now
     expect(keysAfter(`NS.UI.keys.newQuest:GetScript("OnClick")()`)).toEqual([]);
     expect(vm.run(`return tostring(FamiliarQuestMenu:IsShown())`)).toBe("true");
-    const shown = vm.run(`local t = {} for _, b in ipairs(NS.UI.questMenu.buttons) do if b:IsShown() then t[#t + 1] = b:GetText() end end return table.concat(t, ",")`);
-    expect(shown).toBe("Claude Code,Codex");
+    const shown = () => vm.run(`local t = {} for _, b in ipairs(NS.UI.questMenu.buttons) do if b:IsShown() then t[#t + 1] = b:GetText() end end return table.concat(t, ",")`);
+    expect(shown()).toBe("Claude Code,Codex");
     // The menu opens over the quest list, where the Glass paints: it is reported as an occluder.
     expect(last("layout").occ?.length ?? 0).toBeGreaterThanOrEqual(1);
     const codex = `(function() for _, b in ipairs(NS.UI.questMenu.buttons) do if b.key == "newCodex" then return b end end end)()`;
     expect(keysAfter(`MOCK.fire(${codex}, "OnClick")`)).toEqual(["newCodex"]);
     expect(vm.run(`return tostring(FamiliarQuestMenu:IsShown())`)).toBe("false");
-    // Codex switched off in the control panel: + Quest starts a Claude quest directly.
-    vm.run(`FamiliarSyncData.providers = { "claude", "hermes" }`);
+    // Enabled ACP familiars (e.g. Hermes, Grok, custom) appear in + Quest and send { k = "new", a = id }.
+    vm.run(`FamiliarSyncData.providers = { "claude", "hermes", "gemini" }`);
+    expect(keysAfter(`NS.UI.keys.newQuest:GetScript("OnClick")()`)).toEqual([]);
+    expect(vm.run(`return tostring(FamiliarQuestMenu:IsShown())`)).toBe("true");
+    expect(shown()).toBe("Claude Code,Hermes,Gemini");
+    const hermes = `(function() for _, b in ipairs(NS.UI.questMenu.buttons) do if b.id == "hermes" then return b end end end)()`;
+    expect(keyMsgsAfter(`MOCK.fire(${hermes}, "OnClick")`)).toEqual([expect.objectContaining({ k: "new", a: "hermes" })]);
+    expect(vm.run(`return tostring(FamiliarQuestMenu:IsShown())`)).toBe("false");
+    // Only one familiar switched on (built-in or ACP): + Quest starts it directly without a menu.
+    vm.run(`FamiliarSyncData.providers = { "claude" }`);
     expect(keysAfter(`NS.UI.keys.newQuest:GetScript("OnClick")()`)).toEqual(["newClaude"]);
     expect(vm.run(`return tostring(FamiliarQuestMenu:IsShown())`)).toBe("false");
-    // Closing the window closes the menu.
-    vm.run(`FamiliarSyncData.providers = nil NS.UI.keys.newQuest:GetScript("OnClick")() NS.UI.Hide()`);
+    vm.run(`FamiliarSyncData.providers = { "hermes" }`);
+    expect(keyMsgsAfter(`NS.UI.keys.newQuest:GetScript("OnClick")()`)).toEqual([expect.objectContaining({ k: "new", a: "hermes" })]);
+    expect(vm.run(`return tostring(FamiliarQuestMenu:IsShown())`)).toBe("false");
+    // Closing the window closes the menu (and nil providers falls back to Claude Code + Codex).
+    vm.run(`FamiliarSyncData.providers = nil NS.UI.keys.newQuest:GetScript("OnClick")()`);
+    expect(shown()).toBe("Claude Code,Codex");
+    vm.run(`NS.UI.Hide()`);
     expect(vm.run(`return tostring(FamiliarQuestMenu:IsShown())`)).toBe("false");
     vm.run(`NS.UI.Show()`);
     advance(1);

@@ -40,4 +40,15 @@ describe("README media", () => {
     const bytes = readdirSync(dir).reduce((n, f) => n + statSync(join(dir, f)).size, 0);
     expect(bytes).toBeLessThanOrEqual(6 * 1024 * 1024);
   });
+  it("keeps render-media.mjs stand-in chrome aligned with current UI.lua buttons", () => {
+    const script = readFileSync(join(repo, "companion", "scripts", "render-media.mjs"), "utf8");
+    const buttonsBlock = script.match(/const BUTTONS = \[[\s\S]*?\];/)?.[0] ?? "";
+    for (const current of ["+ Quest", "+ Chat", "Back", "Model", "Full", "Deny", "Stop", "Send"]) {
+      expect(buttonsBlock).toContain(`"${current}"`);
+    }
+    for (const removed of ["+ Claude", "+ Codex", "Mode", "Text", "Log", "Focus", "Approve", "Always"]) {
+      expect(buttonsBlock).not.toContain(`"${removed}"`);
+    }
+    expect(script).not.toMatch(/document\.querySelector\("\.btn\.ok"\)\.getBoundingClientRect/);
+  });
 });
