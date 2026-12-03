@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { changedConfigKeys, describeAddonMessage, describeOverlayAction, diagnosticsText, LOG_LINE_MAX, logLine, redact, rotateLog } from "../src/main/log-file";
+import { changedConfigKeys, describeAddonMessage, describeOverlayAction, diagnosticsText, LOG_LINE_MAX, logLine, LogWriter, redact, rotateLog } from "../src/main/log-file";
 
 describe("familiar.log", () => {
   it("records addon messages by type and size, never their text or the character", () => {
@@ -38,6 +38,26 @@ describe("familiar.log", () => {
     rotateLog(file, 5);
     expect(fs.readFileSync(file + ".1", "utf8")).toBe("newer log!"); // only one old log is kept
     rotateLog(path.join(dir, "missing.log"), 5); // no log yet: nothing to do
+  });
+
+  it("LogWriter coalesces async writes, rotates live past maxBytes, and supports sync shutdown flush", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "familiar-logw-"));
+    const file = path.join(dir, "familiar.log");
+    const writer = new LogWriter(file, 40);
+    writer.write("line-one");
+    writer.write("line-two");
+    await writer.flush();
+    expect(fs.readFileSync(file, "utf8")).toBe("line-one\nline-two\n");
+    // Exceed 40 bytes to trigger live rotation to familiar.log.1
+    writer.write("123456789012345678901234567890");
+    await writer.flush();
+    expect(fs.readFileSync(file + ".1", "utf8")).toBe("line-one\nline-two\n");
+    expect(fs.readFileSync(file, "utf8")).toBe("123456789012345678901234567890\n");
+    // Sync shutdown flush drains queued lines immediately
+    const writer2 = new LogWriter(file, 200);
+    writer2.write("final-shutdown-line");
+    writer2.flushSync();
+    expect(fs.readFileSync(file, "utf8")).toContain("final-shutdown-line\n");
   });
 });
 

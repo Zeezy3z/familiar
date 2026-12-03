@@ -48,6 +48,17 @@ interface Known {
 const home = os.homedir();
 const exists = (...p: string[]) => fs.existsSync(path.join(...p));
 
+let codexExeCache: { at: number; override?: string; exe: string | null } | undefined;
+function cachedCodexExe(override?: string): string | null {
+  const now = Date.now();
+  if (codexExeCache && codexExeCache.override === override && now - codexExeCache.at < 30_000) {
+    return codexExeCache.exe;
+  }
+  const exe = findCodexExe(override) ?? null;
+  codexExeCache = { at: now, override, exe };
+  return exe;
+}
+
 const KNOWN: Record<string, Known> = {
   claude: {
     installUrl: "https://docs.claude.com/en/docs/claude-code/setup",
@@ -62,7 +73,7 @@ const KNOWN: Record<string, Known> = {
     installUrl: "https://openai.com/codex/",
     installCommand: "npm i -g @openai/codex",
     // Same resolver the backend runs: override, CLI on PATH (winget/scoop/npm), then the Codex app.
-    installed: () => findCodexExe(peekConfig().codexExe) ?? null,
+    installed: () => cachedCodexExe(peekConfig().codexExe),
     signedIn: () => exists(process.env.CODEX_HOME || path.join(home, ".codex"), "auth.json") || !!process.env.OPENAI_API_KEY,
     how: "Codex app or `npm i -g @openai/codex`; signs in with a ChatGPT account or OPENAI_API_KEY",
     found: "Codex",
@@ -92,7 +103,12 @@ export function providerAvailable(id: string): boolean | undefined {
   return k ? !!k.installed() && k.signedIn() : undefined;
 }
 
-export function providerSetup(enabled: (id: string) => boolean, custom: Record<string, Partial<AcpProviderConfig>> = {}): ProviderSetup[] {
+export function providerSetup(
+  enabled: (id: string) => boolean,
+  custom: Record<string, Partial<AcpProviderConfig>> = {},
+  opts?: { codexExe?: string; refresh?: boolean },
+): ProviderSetup[] {
+  if (opts?.refresh) codexExeCache = undefined;
   const ids = [...new Set(["claude", "codex", ...Object.keys(DEFAULT_ACP_PROVIDERS), ...Object.keys(custom)])];
   return ids.map((id) => {
     const info = providerInfo(id);
@@ -110,7 +126,7 @@ export function providerSetup(enabled: (id: string) => boolean, custom: Record<s
         canLogin: false,
       };
     }
-    const exe = k.installed();
+    const exe = id === "codex" && opts && "codexExe" in opts ? cachedCodexExe(opts.codexExe) : k.installed();
     const signedIn = !!exe && k.signedIn();
     const why = exe ? undefined : k.why?.();
     return {

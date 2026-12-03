@@ -7,6 +7,7 @@ import { Marked } from "marked";
 import type { DetailModel, EntryView, RenderModel, Row, TrackerLine } from "../hub/viewmodel";
 import { threadState } from "./thread-state";
 import { approvalPreview } from "./approval-preview";
+import { splitStreamingMarkdown } from "./stream-md";
 import type { GlassBridge } from "../main/preload-overlay";
 import { CUES, type Cue, DEFAULT_CUE_VOLUME, playCue } from "../shared/cues";
 import { INCOMPLETE_REQUEST, REPLY_READY, needYou, repliesReady } from "../shared/words";
@@ -36,7 +37,7 @@ interface Layout {
 }
 
 const marked = new Marked({ gfm: true, breaks: true });
-let guessLanguage = true; // md() turns it off for a streaming entry
+let highlightCode = true; // md() turns it off for an active streaming tail; finalized blocks highlight once
 // Agent output may contain raw HTML: a class survives only where the renderer itself puts one (the
 // code renderer below: "code" on <pre>, then highlight.js's "hljs…" spans), so a reply can't borrow
 // Glass classes (positioned panes, glows, buttons) to spoof UI.
@@ -55,9 +56,13 @@ marked.use({
       const l = (lang ?? "").split(/\s/)[0];
       let html: string;
       try {
-        // Guessing an unlabelled fence's language is the slow part (71 ms per push on a 12k reply):
-        // while the reply streams it stays plain, and is highlighted once when it completes.
-        html = l && hljs.getLanguage(l) ? hljs.highlight(text, { language: l }).value : guessLanguage ? hljs.highlightAuto(text).value : esc(text);
+        // Highlight only closed/finalized blocks and completed replies; active streaming tails stay plain
+        // so 150 ms deltas never re-run hljs / highlightAuto on incomplete fences.
+        html = !highlightCode
+          ? esc(text)
+          : l && hljs.getLanguage(l)
+            ? hljs.highlight(text, { language: l }).value
+            : hljs.highlightAuto(text).value;
       } catch {
         html = esc(text);
       }
@@ -311,6 +316,23 @@ function applyLayout(moveOnly = false) {
 // it ({ type: "copyReply", thread, entry }) can be proved like any other.
 const GRANTS = new Set(["decide", "answer", "adoptConfirm", "adoptNew", "adoptRetry", "heldRetry", "heldCopy"]);
 const PAINTED = ".card.pending .btns [data-act], .card.pending .btns [data-grant], .reply-tools [data-act]";
+const cardHashCache = new WeakMap<HTMLElement, string>();
+function cardTextHash(card: HTMLElement): string {
+  const cached = cardHashCache.get(card);
+  if (cached !== undefined) return cached;
+  // The card's own text: a refusal line is not part of it, so writing one never restarts the wait
+  // (the pinned card's line sits outside its box, overlay.css, so nothing moves either).
+  let h = 5381;
+  const refused = card.querySelector(".card-refused");
+  const texts = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+  for (let n = texts.nextNode(); n; n = texts.nextNode()) {
+    if (refused?.contains(n)) continue;
+    for (const ch of n.nodeValue ?? "") h = ((h * 33) ^ ch.charCodeAt(0)) >>> 0;
+  }
+  const sig = h.toString(36);
+  cardHashCache.set(card, sig);
+  return sig;
+}
 let paintedSent = "[]";
 let paintedTimer: ReturnType<typeof setTimeout> | undefined;
 function schedulePainted() {
@@ -324,29 +346,27 @@ function schedulePainted() {
   }, 0);
 }
 function paintedButtons() {
+  const buttons = els.detail.querySelectorAll<HTMLElement>(PAINTED);
+  if (!buttons.length) return [];
   const W = window.innerWidth, H = window.innerHeight;
   const frac = (b: DOMRect): Rect => [b.left / W, b.top / H, b.width / W, b.height / H];
+  const areaRects = new Map<HTMLElement, DOMRect>();
   const out: { act: { type: string }; rect: Rect; card: Rect; sig: string }[] = [];
-  for (const el of els.detail.querySelectorAll<HTMLElement>(PAINTED)) {
+  for (const el of buttons) {
     const act = JSON.parse(el.dataset.grant ?? el.dataset.act!);
     if (!(GRANTS.has(act.type) || act.type === "copyReply") || act.decision === "deny") continue;
     const card = el.closest<HTMLElement>(".card, .entry")!;
     const area = el.closest<HTMLElement>("#pinned, #detail-scroll");
     if (!area || area.style.display === "none") continue;
-    const view = area.getBoundingClientRect();
+    let view = areaRects.get(area);
+    if (!view) {
+      view = area.getBoundingClientRect();
+      areaRects.set(area, view);
+    }
     const b = el.getBoundingClientRect();
     if (!b.width || !b.height || b.left < view.left || b.right > view.right || b.top < view.top || b.bottom > view.bottom) continue;
     const onTop = [[0.5, 0.5], [0.1, 0.2], [0.9, 0.2], [0.1, 0.8], [0.9, 0.8]].every(([fx, fy]) => el.contains(document.elementFromPoint(b.left + b.width * fx, b.top + b.height * fy)));
     if (!onTop) continue;
-    // The card's own text: a refusal line is not part of it, so writing one never restarts the wait
-    // (the pinned card's line sits outside its box, overlay.css, so nothing moves either).
-    let h = 5381;
-    const refused = card.querySelector(".card-refused");
-    const texts = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
-    for (let n = texts.nextNode(); n; n = texts.nextNode()) {
-      if (refused?.contains(n)) continue;
-      for (const ch of n.nodeValue ?? "") h = ((h * 33) ^ ch.charCodeAt(0)) >>> 0;
-    }
     // The card as far as it shows: a long reply (or card) runs past the pane, and past the window.
     const c = card.getBoundingClientRect();
     const seen = new DOMRect(Math.max(c.left, view.left), Math.max(c.top, view.top), 0, 0);
@@ -354,12 +374,33 @@ function paintedButtons() {
     seen.height = Math.min(c.bottom, view.bottom) - seen.y;
     // Main keys a proof on type + quest + request + decision or label: a Copy names its reply as the label.
     const reported = act.type === "copyReply" ? { type: act.type, thread: act.thread, label: act.entry } : act;
-    out.push({ act: reported, rect: frac(b), card: frac(seen), sig: h.toString(36) });
+    out.push({ act: reported, rect: frac(b), card: frac(seen), sig: cardTextHash(card) });
   }
   return out.sort((a, b) => Number(a.act.type === "copyReply") - Number(b.act.type === "copyReply"));
 }
-// Anything that moves a button without a layout pass (fonts, images, a late reflow) is caught here.
-setInterval(schedulePainted, 250);
+// Event- and observer-driven painted tracking (replaces unconditional 250 ms polling): catches
+// layout resizes, DOM mutations, scrolling, and late font loads immediately with zero idle CPU.
+if (typeof ResizeObserver !== "undefined") {
+  const ro = new ResizeObserver(() => {
+    syncPinned();
+    schedulePainted();
+  });
+  for (const target of [els.detail, els.detailScroll, els.pinned, els.content]) ro.observe(target);
+}
+if (typeof MutationObserver !== "undefined") {
+  const mo = new MutationObserver((records) => {
+    for (const r of records) {
+      const node = r.target instanceof HTMLElement ? r.target : r.target.parentElement;
+      if (!node || node.closest(".card-refused")) continue;
+      const card = node.closest<HTMLElement>(".card, .entry");
+      if (card) cardHashCache.delete(card);
+    }
+    schedulePainted();
+  });
+  mo.observe(els.detail, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["class", "style", "hidden", "data-act", "data-grant"] });
+}
+els.detail.addEventListener("scroll", schedulePainted, true);
+document.fonts?.ready.then(() => schedulePainted());
 
 // The familiar calls from the minimap (round 6 §2.2): a quest giver's mark at the top-right of the
 // addon's minimap button, painted from the rect the addon reports (layout.mini; no rect, no badge).
@@ -436,8 +477,25 @@ function renderRows(rows: Row[], title: string) {
   setHtml(els.rows, html);
 }
 
-const entryCache = new Map<string, { sig: string; identity: string; text?: string; output?: string; el: HTMLElement }>();
+interface CachedEntry {
+  sig: string;
+  identity: string;
+  text?: string;
+  output?: string;
+  el: HTMLElement;
+  stream?: { prefixLen: number; stableEl: HTMLElement; tailEl: HTMLElement };
+}
+const entryCache = new Map<string, CachedEntry>();
 let lastDetailKey = "";
+
+function entrySig(e: EntryView, d: ThreadDetail, isPinned: boolean, blur: boolean): string {
+  const card = e.kind === "approval"
+    ? `${d.agent}\0${d.project}\0${d.cwd}\0${approve.byClick ? 1 : 0}\0${approve.key}\0${isPinned ? 1 : 0}\0${e.approval ?? ""}\0${e.requestId ?? ""}\0${e.cut ? 1 : 0}\0${e.incomplete ? 1 : 0}\0${e.canAlways ? 1 : 0}\0${e.refused ?? ""}\0${e.options?.join("\x1f") ?? ""}`
+    : "";
+  const b = (e.kind === "user" || e.kind === "assistant" || e.kind === "reasoning") && blur ? "1" : "0";
+  const ext = e.kind === "assistant" && d.external ? "1" : "0";
+  return `${e.id}\0${e.kind}\0${e.title ?? ""}\0${e.name ?? ""}\0${e.status ?? ""}\0${e.streaming ? 1 : 0}\0${e.expanded ? 1 : 0}\0${e.level ?? ""}\0${b}\0${ext}\0${card}`;
+}
 
 function renderDetail(d: DetailModel) {
   const storage = model?.storage ? `<div class="notice ${model.storage.level === "error" ? "error" : ""}" role="status">${esc(model.storage.text)}</div>` : "";
@@ -519,16 +577,16 @@ function renderDetail(d: DetailModel) {
   // transcript while it waits, so it cannot scroll away unnoticed; any later one waits in the transcript.
   const pinId = d.external ? undefined : d.entries.find((e) => e.kind === "approval" && e.approval === "pending")?.id;
   let pinned: HTMLElement | undefined;
+  const blur = blurOn();
   for (const e of d.entries) {
     seen.add(e.id);
     // Slice IDs can be reused for different desktop messages, including equal-length text.
-    const { text, output, ...metadata } = e;
+    const { text, output } = e;
+    const isPinned = e.id === pinId;
     // What else shapes an entry's HTML: cards show the agent, zone and folder (Hide names blanks
     // them) and how to approve; replies and your messages carry Stream-safe's reveal. Nothing else
     // does, so a change to those leaves every other entry as it is.
-    const card = e.kind === "approval";
-    const sig = JSON.stringify([metadata, card && [d.agent, d.project, d.cwd, approve, e.id === pinId],
-      (e.kind === "user" || e.kind === "assistant" || e.kind === "reasoning") && blurOn(), e.kind === "assistant" && d.external]);
+    const sig = entrySig(e, d, isPinned, blur);
     let c = entryCache.get(e.id);
     if (!c) {
       const el = document.createElement("div");
@@ -537,10 +595,37 @@ function renderDetail(d: DetailModel) {
       entryCache.set(e.id, c);
     }
     if (c.sig !== sig || c.text !== text || c.output !== output) {
-      c.identity = JSON.stringify([e.kind, e.name, text]);
-      c.el.className = `entry ${e.kind}${e.streaming ? " streaming" : ""}${e.level ? " " + e.level : ""}`;
-      c.el.innerHTML = entryHtml(e, d, e.id === pinId);
-      c.sig = sig;
+      c.identity = `${e.kind}\0${e.name ?? ""}\0${text}`;
+      const streamable = (e.kind === "assistant" || e.kind === "reasoning") && !!e.streaming;
+      if (streamable) {
+        const { stable, tail } = splitStreamingMarkdown(text);
+        const canAppend = !!c.stream && c.sig === sig && (c.text !== undefined) &&
+          text.startsWith(c.text.slice(0, c.stream.prefixLen));
+        if (canAppend && c.stream) {
+          if (stable.length > c.stream.prefixLen) {
+            c.stream.stableEl.insertAdjacentHTML("beforeend", md(stable.slice(c.stream.prefixLen), false));
+            c.stream.prefixLen = stable.length;
+          }
+          c.stream.tailEl.innerHTML = `${md(tail, true)}<span class="caret">▍</span>`;
+        } else {
+          c.el.className = `entry ${e.kind} streaming${e.level ? " " + e.level : ""}`;
+          const revealAct = blur ? ` data-act="${REVEAL}"` : "";
+          c.el.innerHTML = `<div class="body md"${revealAct}><div class="md-stable"></div><div class="md-tail"></div></div>`;
+          const stableEl = c.el.querySelector<HTMLElement>(".md-stable")!;
+          const tailEl = c.el.querySelector<HTMLElement>(".md-tail")!;
+          if (stable) stableEl.innerHTML = md(stable, false);
+          tailEl.innerHTML = `${md(tail, true)}<span class="caret">▍</span>`;
+          c.stream = { prefixLen: stable.length, stableEl, tailEl };
+        }
+        cardHashCache.delete(c.el);
+        c.sig = sig;
+      } else {
+        c.stream = undefined;
+        c.el.className = `entry ${e.kind}${e.streaming ? " streaming" : ""}${e.level ? " " + e.level : ""}`;
+        c.el.innerHTML = entryHtml(e, d, isPinned);
+        cardHashCache.delete(c.el);
+        c.sig = sig;
+      }
     }
     c.el.classList.toggle("revealed", revealed.has(e.id));
     // Retain this push's strings without allocating escaped copies on every update.
@@ -1026,12 +1111,9 @@ bridge.on("layout", (l: Layout) => {
     });
 });
 bridge.on("model", (m: RenderModel) => {
-  // Font size and where notices go are applied with the layout.
-  const relayout = !model || model.fontScale !== m.fontScale || model.raidWarnings !== m.raidWarnings;
   model = m;
   if (m.providers) PROVIDERS = m.providers;
-  render();
-  if (relayout) applyLayout();
+  render(); // render() calls applyLayout()
 });
 bridge.on("input", onInput);
 bridge.on("approve", (a: { byClick?: unknown; key?: unknown }) => {
@@ -1076,7 +1158,7 @@ function diffHtml(text: string): string {
 }
 
 function md(text: string, streaming = false): string {
-  guessLanguage = !streaming;
+  highlightCode = !streaming;
   try {
     // Text only: an agent's reply never paints pictures, plays media, or draws anything that covers or
     // passes for the Glass's own controls (forms, dialogs, popovers, positioned or hidden content).
@@ -1084,7 +1166,7 @@ function md(text: string, streaming = false): string {
   } catch {
     return esc(text);
   } finally {
-    guessLanguage = true;
+    highlightCode = true;
   }
 }
 // Marked emits none of these for what Familiar renders (its task-list <input> is replaced above).

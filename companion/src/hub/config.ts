@@ -136,13 +136,46 @@ export function writeFileAtomic(file: string, text: string, expected?: Buffer) {
   fs.renameSync(file + ".tmp", file);
 }
 
+/** Async atomic write via temp file + rename so Electron's main thread never stalls on disk I/O.
+ * `isCurrent`: optional guard returning false if a newer write superseded this one. */
+export async function writeFileAtomicAsync(
+  file: string,
+  text: string,
+  expected?: Buffer,
+  isCurrent: () => boolean = () => true,
+): Promise<boolean> {
+  const tmp = file + ".tmp";
+  await fs.promises.writeFile(tmp, text, "utf8");
+  if (!isCurrent()) return false;
+  if (expected) {
+    let same = false;
+    try { same = (await fs.promises.readFile(file)).equals(expected); } catch { /* Missing/unreadable also conflicts. */ }
+    if (!same) throw Object.assign(new Error("source changed before replacement"), { code: "ESTALE" });
+  }
+  if (!isCurrent()) return false;
+  await fs.promises.rename(tmp, file);
+  return true;
+}
+
+let peekCache: { file: string; mtimeMs: number; size: number; cfg: Config } | undefined;
+
 /** The saved config over the defaults, read-only: never creates, moves or rewrites config.json (for
- * readers outside main, such as agent catalogs). */
+ * readers outside main, such as agent catalogs). Cached by file mtime+size to avoid repeated reads. */
 export function peekConfig(): Config {
+  const file = path.join(appDataPath(), "config.json");
   try {
-    const user = JSON.parse(fs.readFileSync(path.join(appDataPath(), "config.json"), "utf8"));
-    if (user && typeof user === "object" && !Array.isArray(user)) return withDefaults(user);
+    const st = fs.statSync(file);
+    if (peekCache && peekCache.file === file && peekCache.mtimeMs === st.mtimeMs && peekCache.size === st.size) {
+      return { ...peekCache.cfg };
+    }
+    const user = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (user && typeof user === "object" && !Array.isArray(user)) {
+      const cfg = withDefaults(user);
+      peekCache = { file, mtimeMs: st.mtimeMs, size: st.size, cfg };
+      return { ...cfg };
+    }
   } catch {
+    if (peekCache?.file === file) peekCache = undefined;
     /* missing or unreadable: defaults */
   }
   return { ...DEFAULT_CONFIG };

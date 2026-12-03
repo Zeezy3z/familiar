@@ -206,6 +206,11 @@ export class ApprovalGate {
   get size() {
     return this.targets.size;
   }
+  /** True when at least one non-copyReply granting card (approval, question, confirm, held) is painted. */
+  get hasApproval(): boolean {
+    for (const t of this.targets.values()) if (t.p.act.type !== "copyReply") return true;
+    return false;
+  }
   has(key: string) {
     return this.targets.has(key);
   }
@@ -254,6 +259,27 @@ export class ApprovalGate {
     }
     return { ok: false, how: "click", why: "no mouse release on the Glass button" };
   }
+}
+
+/** Polling intervals for Win32 input sampling: 100 Hz ONLY while an approval card is pending,
+ * a drag/press is active, or an Approve key hint is held; 20 Hz idle with Glass open; 10 Hz when
+ * Glass is hidden; 5 Hz when WoW is not running. */
+export const SAMPLE_FAST_MS = 10;
+export const SAMPLE_SLOW_MS = 50;
+export const SAMPLE_IDLE_MS = 100;
+export const SAMPLE_NO_GAME_MS = 200;
+
+export function sampleIntervalMs(state: {
+  game: boolean;
+  overlayShown: boolean;
+  hasApproval: boolean;
+  drag: boolean;
+  press: boolean;
+  heldHint: boolean;
+}): number {
+  if (!state.game) return SAMPLE_NO_GAME_MS;
+  if (state.hasApproval || state.drag || state.press || state.heldHint) return SAMPLE_FAST_MS;
+  return state.overlayShown ? SAMPLE_SLOW_MS : SAMPLE_IDLE_MS;
 }
 
 // WoW binding names -> Win32 virtual keys (US layout for punctuation). Unknown = not verifiable.

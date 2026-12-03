@@ -1,6 +1,9 @@
 // The shipped defaults carry no one's machine: no project roots, only generic exclusions.
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_CONFIG } from "../src/hub/config";
+import { DEFAULT_CONFIG, peekConfig } from "../src/hub/config";
 
 describe("DEFAULT_CONFIG", () => {
   it("offers no project roots until the user adds some", () => {
@@ -23,5 +26,30 @@ describe("DEFAULT_CONFIG", () => {
 
   it("plays cues at volume 70 of 100 until the player picks another", () => {
     expect(DEFAULT_CONFIG.soundVolume).toBe(70);
+  });
+
+  it("peekConfig caches unchanged config.json reads by mtime+size and refreshes on edits", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "familiar-cfg-"));
+    const before = process.env.APPDATA;
+    process.env.APPDATA = tmp;
+    try {
+      const dir = path.join(tmp, "Familiar");
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, "config.json");
+      const fixed = new Date(1_700_000_000_000);
+      fs.writeFileSync(file, '{"soundVolume":42}');
+      fs.utimesSync(file, fixed, fixed);
+      expect(peekConfig().soundVolume).toBe(42);
+      // Same mtime + size -> served from cache without re-reading disk.
+      fs.writeFileSync(file, '{"soundVolume":99}');
+      fs.utimesSync(file, fixed, fixed);
+      expect(peekConfig().soundVolume).toBe(42);
+      // Changing size or mtime invalidates the cache immediately.
+      fs.writeFileSync(file, '{"soundVolume":88,"codexExe":"C:\\\\bin\\\\codex.exe"}');
+      expect(peekConfig().soundVolume).toBe(88);
+    } finally {
+      if (before === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = before;
+    }
   });
 });

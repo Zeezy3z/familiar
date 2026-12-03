@@ -299,6 +299,7 @@ export class Hub {
   private listeners = new Set<(why: string) => void>();
   private toastSeq = 1;
   private saveTimer?: NodeJS.Timeout;
+  private dirty = false;
   /** Opens an agent app's link ("Continue in <app>"); main sets it to the shell. */
   openExternal: (url: string) => void = () => {};
   /** "Suggest a change": opens our pre-filled new-issue form (main gates the URL prefix). */
@@ -567,35 +568,47 @@ export class Hub {
     return () => this.listeners.delete(h);
   }
 
+  /** Change reasons that never mutate persisted threads.json state (zero idle disk writes). */
+  private static readonly TRANSIENT_CHANGES = new Set([
+    "hover", "delta", "hello", "toast", "external", "projects",
+    "providers", "config", "start", "history", "draft", "confirm", "held", "ui", "storage",
+  ]);
+
   changed(why: string) {
     for (const h of this.listeners) h(why);
-    // Streaming text isn't saved token by token: the finished message, approvals and the turn's
-    // end are (each schedules a save), and the user's own words are saved at once.
-    if (why !== "hover" && why !== "delta") this.scheduleSave();
+    // Streaming text, 20s heartbeats, toast pruning and UI-only toggles never touch threads.json.
+    if (!Hub.TRANSIENT_CHANGES.has(why)) {
+      this.dirty = true;
+      this.scheduleSave();
+    }
   }
 
   // ---- persistence ----------------------------------------------------------------------------
   private load() {
     try {
       const data = this.threadStore.read();
+      let mutated = this.threadStore.hasPendingRecovery;
       for (const t of data.threads ?? []) {
-        if (isExcluded(t.cwd, this.cfg())) continue;
-        if (Date.now() - (t.updatedAt ?? 0) > PRUNE_AFTER_MS) continue;
+        if (isExcluded(t.cwd, this.cfg())) { mutated = true; continue; }
+        if (Date.now() - (t.updatedAt ?? 0) > PRUNE_AFTER_MS) { mutated = true; continue; }
         // A turn that was running when Familiar stopped did not finish; say so instead of
         // letting it look complete.
         const cut = t.status === "running" || t.status === "approval";
         if (t.attentionSeen === undefined) {
           const e = attentionEntry(t);
           t.attentionSeen = cut || t.unread || !e ? null : attentionRevision(e);
+          mutated = true;
         }
         t.status = t.status === "new" ? "new" : t.lastError ? "error" : "idle";
         for (const e of t.entries) {
           e.streaming = false;
-          if (e.kind === "approval" && e.approval === "pending") settle(e, "expired");
-          if (e.kind === "tool" && e.status === "running") e.status = "unknown";
+          if (e.kind === "approval" && e.approval === "pending") { settle(e, "expired"); mutated = true; }
+          if (e.kind === "tool" && e.status === "running") { e.status = "unknown"; mutated = true; }
         }
-        if (cut)
+        if (cut) {
           t.entries.push({ id: uid("n"), kind: "notice", text: INTERRUPTED_NOTE, at: Date.now(), level: "error" });
+          mutated = true;
+        }
         this.threads.set(t.id, t);
       }
       if (data.view) {
@@ -608,6 +621,10 @@ export class Hub {
       this.hidden = new Set(data.hidden ?? []);
       this.archivedInSource = new Set(data.archivedInSource ?? []);
       this.acked = Array.isArray(data.acked) ? data.acked.slice(-100) : [];
+      if (mutated) {
+        this.dirty = true;
+        this.scheduleSave();
+      }
     } catch (e) {
       this.threadStore.blockUnexpectedLoad(); // Never replace partial state after an unexpected load failure.
       this.log("[hub] saved quests unavailable: " + storageCode(e));
@@ -618,11 +635,14 @@ export class Hub {
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = undefined;
-      this.saveNow();
+      // One-time damaged-file recovery keeps the read-compare-rename window narrow synchronously;
+      // all ordinary saves run asynchronously off the Electron main thread.
+      if (this.threadStore.hasPendingRecovery) this.saveNow();
+      else void this.saveAsync();
     }, 2000);
   }
 
-  saveNow(): boolean {
+  private storedSnapshot() {
     const threads = [...this.threads.values()].map((t) => ({
       ...t,
       // A fresh session must use the requested policy even after a failed transition.
@@ -635,16 +655,39 @@ export class Hub {
         return e;
       }),
     }));
-    const beforeWarning = JSON.stringify(this.storage);
-    const ok = this.threadStore.write({
+    return {
       threads,
       view: { selected: this.view.selected, collapsed: [...this.view.collapsed], pickAgent: this.view.pickAgent, show: this.view.show },
       pinned: [...this.pinned],
       hidden: [...this.hidden],
       archivedInSource: [...this.archivedInSource],
       acked: this.acked,
-    });
+    };
+  }
+
+  /** Coalesced async persistence for scheduled background saves (never stalls Electron's main thread). */
+  async saveAsync(): Promise<boolean> {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = undefined;
+    }
+    this.dirty = false;
+    const beforeWarning = JSON.stringify(this.storage);
+    const ok = await this.threadStore.writeAsync(this.storedSnapshot());
     if (!ok) this.log("[hub] save failed: " + this.threadStore.code);
+    if (beforeWarning !== JSON.stringify(this.storage)) for (const h of this.listeners) h("storage");
+    return ok;
+  }
+
+  saveNow(): boolean {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = undefined;
+    }
+    const beforeWarning = JSON.stringify(this.storage);
+    const ok = this.threadStore.write(this.storedSnapshot());
+    if (ok) this.dirty = false;
+    else this.log("[hub] save failed: " + this.threadStore.code);
     if (beforeWarning !== JSON.stringify(this.storage)) for (const h of this.listeners) h("storage");
     return ok;
   }
@@ -1064,7 +1107,8 @@ export class Hub {
         this.view.zoneAll.add(String(a.key));
         break;
     }
-    this.changed("action");
+    const uiOnly = new Set(["tool", "approvalPreview", "pick", "newIn", "adoptCancel", "heldCancel", "more", "retryHistory", "closePicker", "zoneMore", "start", "pickEffort"]);
+    this.changed(uiOnly.has(String(a.type)) ? "ui" : "action");
   }
 
   /** Archive a quest or desktop thread: gone from the Quest Log, and archived in the agent's own
@@ -1989,7 +2033,12 @@ export class Hub {
   }
 
   async shutdown() {
-    this.saveNow();
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = undefined;
+    }
+    await this.threadStore.flush();
+    if (this.dirty) this.saveNow();
     await Promise.all(Object.values(this.backends).map((b) => b.shutdown().catch(() => {})));
   }
 }

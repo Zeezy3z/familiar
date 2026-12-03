@@ -20,6 +20,77 @@ export function rotateLog(file: string, maxBytes = 2_000_000) {
   }
 }
 
+/** Coalesced async log writer with live size rotation and sync shutdown flush so Electron's main
+ * thread never blocks on per-line fs.appendFileSync calls. */
+export class LogWriter {
+  private queue: string[] = [];
+  private scheduled = false;
+  private draining: Promise<void> | null = null;
+  private bytes = 0;
+  constructor(private file: string, private maxBytes = 2_000_000) {
+    try {
+      this.bytes = fs.statSync(file).size;
+    } catch {
+      this.bytes = 0;
+    }
+  }
+  write(line: string) {
+    this.queue.push(line + "\n");
+    if (!this.scheduled && !this.draining) {
+      this.scheduled = true;
+      queueMicrotask(() => {
+        this.scheduled = false;
+        if (this.queue.length && !this.draining) this.draining = this.drain();
+      });
+    }
+  }
+  private async drain() {
+    try {
+      while (this.queue.length) {
+        const chunk = this.queue.join("");
+        this.queue.length = 0;
+        const size = Buffer.byteLength(chunk, "utf8");
+        try {
+          if (this.bytes > 0 && this.bytes + size > this.maxBytes) {
+            await fs.promises.rename(this.file, this.file + ".1").catch(() => {});
+            this.bytes = 0;
+          }
+          await fs.promises.appendFile(this.file, chunk, "utf8");
+          this.bytes += size;
+        } catch {
+          /* ignore logging disk errors */
+        }
+      }
+    } finally {
+      this.draining = null;
+      if (this.queue.length) this.draining = this.drain();
+    }
+  }
+  async flush() {
+    if (this.scheduled && !this.draining && this.queue.length) {
+      this.scheduled = false;
+      this.draining = this.drain();
+    }
+    while (this.draining) await this.draining;
+  }
+  flushSync() {
+    if (!this.queue.length) return;
+    const chunk = this.queue.join("");
+    this.queue.length = 0;
+    const size = Buffer.byteLength(chunk, "utf8");
+    try {
+      if (this.bytes > 0 && this.bytes + size > this.maxBytes) {
+        try { fs.renameSync(this.file, this.file + ".1"); } catch { /* ignore */ }
+        this.bytes = 0;
+      }
+      fs.appendFileSync(this.file, chunk, "utf8");
+      this.bytes += size;
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 /** An addon message for the log: its type, key and text length, never the text itself. */
 export function describeAddonMessage(m: Record<string, unknown>): string {
   if (m.t === "hello") return `[addon] hello build ${m.build} iface ${m.iface} addon ${m.addon}`;

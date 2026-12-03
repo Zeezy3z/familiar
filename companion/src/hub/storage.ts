@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Entry, Thread } from "./hub";
 import { MODES } from "../agents/types";
-import { writeFileAtomic } from "./config";
+import { writeFileAtomic, writeFileAtomicAsync } from "./config";
 
 /** `format`: the file's version, when it was one this Familiar can't read (kept aside whole). */
 export interface RecoveryNotice { backup: string; skipped: number; recovered: number; at: number; format?: string }
@@ -85,10 +85,19 @@ export class ThreadStore {
   private blocked?: "read" | "preserve" | "conflict";
   private writeError = false;
   private notice?: RecoveryNotice;
+  private writeSeq = 0;
+  private lastSerialized?: string;
+  private pendingData?: StoredQuests;
+  private inflight?: Promise<void>;
   code = "other";
   /** The last read found no saved-quest file at all: Familiar's first run on this profile. */
   firstRun = false;
   constructor(private file: string) {}
+
+  /** True when a damaged file was preserved to .recovery and awaits replacement on the next save. */
+  get hasPendingRecovery(): boolean {
+    return this.original !== undefined;
+  }
 
   get warning(): StorageWarning | undefined {
     if (this.blocked) return { level: "error", text: this.blocked === "conflict"
@@ -141,12 +150,20 @@ export class ThreadStore {
     throw Object.assign(new Error("recovery slots unavailable"), { code: "EIO" });
   }
 
+  private serialize(data: StoredQuests): string {
+    return JSON.stringify({ ...this.extras, ...data, version: 1, ...(this.notice ? { recovery: this.notice } : {}) });
+  }
+
   write(data: StoredQuests): boolean {
     if (this.blocked) return false;
+    this.pendingData = undefined;
+    this.writeSeq++;
     try {
-      writeFileAtomic(this.file, JSON.stringify({ ...this.extras, ...data, version: 1, ...(this.notice ? { recovery: this.notice } : {}) }), this.original);
+      const text = this.serialize(data);
+      writeFileAtomic(this.file, text, this.original);
       this.original = undefined;
       this.writeError = false;
+      this.lastSerialized = text;
       return true;
     } catch (e) {
       this.code = storageCode(e);
@@ -154,5 +171,46 @@ export class ThreadStore {
       else this.writeError = true;
       return false;
     }
+  }
+
+  /** Coalesced async atomic write: skips disk I/O when serialized bytes match the last successful
+   * write, and yields immediately if superseded by a newer synchronous write(). */
+  async writeAsync(data: StoredQuests): Promise<boolean> {
+    if (this.blocked) return false;
+    this.pendingData = data;
+    if (!this.inflight) {
+      this.inflight = this.drainAsync().finally(() => {
+        this.inflight = undefined;
+      });
+    }
+    await this.inflight;
+    return !this.blocked && !this.writeError;
+  }
+
+  private async drainAsync() {
+    while (this.pendingData && !this.blocked) {
+      const data = this.pendingData;
+      this.pendingData = undefined;
+      const text = this.serialize(data);
+      if (!this.original && !this.writeError && text === this.lastSerialized) continue;
+      const seq = ++this.writeSeq;
+      const expected = this.original;
+      try {
+        const wrote = await writeFileAtomicAsync(this.file, text, expected, () => seq === this.writeSeq);
+        if (!wrote || seq !== this.writeSeq) continue;
+        this.original = undefined;
+        this.writeError = false;
+        this.lastSerialized = text;
+      } catch (e) {
+        if (seq !== this.writeSeq) continue; // Superseded by a newer sync write.
+        this.code = storageCode(e);
+        if (this.code === "ESTALE") this.blocked = "conflict";
+        else this.writeError = true;
+      }
+    }
+  }
+
+  async flush(): Promise<void> {
+    if (this.inflight) await this.inflight;
   }
 }

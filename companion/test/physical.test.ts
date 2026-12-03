@@ -1,7 +1,7 @@
 // Pure kernel: matching decisions from the game to physical input on the PC (no journey reaches it
 // without Electron + koffi).
 import { describe, expect, it } from "vitest";
-import { actKey, ApprovalGate, bindingToVk, CLICK_WINDOW_MS, corroborateClick, KEY_HELD, KEY_WINDOW_MS, PressLog, proofCovers, Rect, Sample, STABLE_MS, TRUSTED } from "../src/main/physical";
+import { actKey, ApprovalGate, bindingToVk, CLICK_WINDOW_MS, corroborateClick, KEY_HELD, KEY_WINDOW_MS, PressLog, proofCovers, Rect, Sample, SAMPLE_FAST_MS, SAMPLE_IDLE_MS, SAMPLE_NO_GAME_MS, SAMPLE_SLOW_MS, sampleIntervalMs, STABLE_MS, TRUSTED } from "../src/main/physical";
 
 const s = (at: number, o: Partial<Sample> = {}): Sample => ({ at, x: 0, y: 0, left: false, right: false, down: new Set(), ctrl: false, shift: false, alt: false, ...o });
 const ident = (x: number, y: number) => ({ x, y });
@@ -297,4 +297,29 @@ describe("bindingToVk", () => {
     [" SPACE ", { vk: 0x20, ctrl: false, shift: false, alt: false }],
   ])("%s", (name, want) => expect(bindingToVk(name)).toEqual(want));
   it.each(["MOUSEWHEELUP", "META-A", "", "F25", "CTRL-"])("%s is not verifiable", (name) => expect(bindingToVk(name)).toBeUndefined());
+});
+
+describe("Win32 polling gating (sampleIntervalMs & ApprovalGate.hasApproval)", () => {
+  const painted = (act: object) => ({ act, rect: [0.5, 0.5, 0.05, 0.03] as Rect, card: [0.4, 0.3, 0.4, 0.25] as Rect, sig: "a" });
+  it("distinguishes pending approvals from passive copyReply buttons", () => {
+    const g = new ApprovalGate();
+    expect(g.hasApproval).toBe(false);
+    g.report([painted({ type: "copyReply", thread: "q1", label: "a1" })], 0);
+    expect(g.size).toBe(1);
+    expect(g.hasApproval).toBe(false);
+    g.report([painted({ type: "copyReply", thread: "q1", label: "a1" }), painted({ type: "decide", thread: "q1", requestId: "r1", decision: "allow" })], 100);
+    expect(g.size).toBe(2);
+    expect(g.hasApproval).toBe(true);
+  });
+
+  it("only polls at 100 Hz (SAMPLE_FAST_MS) when an approval is pending, drag/press is active, or Approve key is held", () => {
+    const base = { game: true, overlayShown: true, hasApproval: false, drag: false, press: false, heldHint: false };
+    expect(sampleIntervalMs({ ...base, game: false })).toBe(SAMPLE_NO_GAME_MS);
+    expect(sampleIntervalMs({ ...base, overlayShown: false })).toBe(SAMPLE_IDLE_MS);
+    expect(sampleIntervalMs(base)).toBe(SAMPLE_SLOW_MS); // Glass open idle -> 20 Hz, NOT 100 Hz
+    expect(sampleIntervalMs({ ...base, hasApproval: true })).toBe(SAMPLE_FAST_MS);
+    expect(sampleIntervalMs({ ...base, drag: true })).toBe(SAMPLE_FAST_MS);
+    expect(sampleIntervalMs({ ...base, press: true })).toBe(SAMPLE_FAST_MS);
+    expect(sampleIntervalMs({ ...base, heldHint: true })).toBe(SAMPLE_FAST_MS);
+  });
 });

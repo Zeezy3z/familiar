@@ -43,12 +43,12 @@ import {
   windowsAbove,
 } from "./win32";
 import { RefusalLog, screenCaptureTrusted, stripScreenBox, type Verdict } from "./capture-gate";
-import { actKey, ApprovalGate, bindingToVk, corroborateClick, KEY_HELD, KEY_WINDOW_MS, NO_PROOF, PressLog, Proof, proofCovers, Rect as ClientRect, TRUSTED } from "./physical";
+import { actKey, ApprovalGate, bindingToVk, corroborateClick, KEY_HELD, KEY_WINDOW_MS, NO_PROOF, PressLog, Proof, proofCovers, Rect as ClientRect, sampleIntervalMs, TRUSTED } from "./physical";
 import { clientInFrame, Drag, dragLayout, dragZone, LogMemo, logLayout, physicalOrigin, rememberLog } from "./geometry";
 import { findWowInstall, installAddon, interfaceCheck, SnapshotWriter, tocInterfaces, uninstallAddon, WowInstall } from "./wow";
 import { RUNNING_BUILD } from "./build";
 import { devEnabled, distributed, serveDevHooks, stripDevEnv } from "./dev-hooks";
-import { changedConfigKeys, describeAddonMessage, describeOverlayAction, diagnosticsText, logLine, redact, rotateLog } from "./log-file";
+import { changedConfigKeys, describeAddonMessage, describeOverlayAction, diagnosticsText, logLine, LogWriter, redact, rotateLog } from "./log-file";
 import { linkDoctor } from "./doctor";
 import { trayNoticeFor } from "./notices";
 import { paintBadge, trayBadgeFor, type TrayBadge } from "./tray-badge";
@@ -100,6 +100,7 @@ function selfTestAndExit(): never {
 // ---- never show Electron error dialogs; log instead ------------------------------------------
 const logFile = path.join(appDataDir(), "familiar.log");
 rotateLog(logFile);
+const logWriter = new LogWriter(logFile);
 const logRing: string[] = [];
 // Every line is redacted here (home folder, usernames, keys, tokens; see log-file.ts) before it
 // reaches the ring, the file or the control panel.
@@ -107,15 +108,14 @@ function log(s: string) {
   const line = logLine(redact(s));
   logRing.push(line);
   if (logRing.length > 400) logRing.shift();
-  try {
-    fs.appendFileSync(logFile, line + "\n");
-  } catch {
-    /* ignore */
-  }
+  logWriter.write(line);
   control?.webContents.send("log", line);
 }
 dialog.showErrorBox = (title, content) => log(`[suppressed dialog] ${title}: ${content}`);
-process.on("uncaughtException", (e) => log("[uncaught] " + (e?.stack ?? e)));
+process.on("uncaughtException", (e) => {
+  log("[uncaught] " + (e?.stack ?? e));
+  logWriter.flushSync();
+});
 process.on("unhandledRejection", (e: any) => log("[unhandled] " + (e?.stack ?? e)));
 
 // The capture/overlay renderers must keep running while hidden or covered.
@@ -341,8 +341,8 @@ function createControl() {
   // Minimizing the panel tucks it into the tray like closing it does; the tray reopens it.
   control.on("minimize", () => control?.hide());
   // Hidden, it got no status pushes (sendStatus): one now brings it up to date.
-  control.on("show", () => sendStatus());
-  control.on("restore", () => sendStatus());
+  control.on("show", () => { lastStatusSent = ""; sendStatus(); });
+  control.on("restore", () => { lastStatusSent = ""; sendStatus(); });
 }
 
 /** The familiar's face with the state badge (tray-badge.ts) painted onto each representation: 16 px
@@ -827,22 +827,26 @@ function sendApprove(force = false) {
 // Drag prediction: watches for a press-and-move on the window's frame so following starts before
 // "dragstart" arrives (that takes a strip frame or two).
 let press: { x: number; y: number; zone: ReturnType<typeof dragZone> } | null = null;
-const SAMPLE_FAST_MS = 10;
-const SAMPLE_SLOW_MS = 50;
 /** Buttons and keys at the last sample: a change is a press or release ("edge"). */
 let lastInput = "";
+let sampleTimer: NodeJS.Timeout | undefined;
 function sampleInput() {
   const now = Date.now();
   if (!game) return gate.setLive(false, now);
+  const needKeys = gate.hasApproval || !!heldHint;
+  if (!overlayShown && !gate.size && !heldHint && !drag && !press) {
+    gate.setLive(false, now);
+    return;
+  }
   const c = cursorPos();
-  const bind = approveBind();
+  const bind = needKeys ? approveBind() : undefined;
   const down = new Set<number>();
   if (bind && keyDown(bind.vk)) down.add(bind.vk);
   const left = leftButtonDown();
   const right = rightButtonDown();
-  const ctrl = keyDown(VK_CONTROL),
-    shift = keyDown(VK_SHIFT),
-    alt = keyDown(VK_MENU);
+  const ctrl = needKeys ? keyDown(VK_CONTROL) : false,
+    shift = needKeys ? keyDown(VK_SHIFT) : false,
+    alt = needKeys ? keyDown(VK_MENU) : false;
   const input = `${+left}${+right}${+down.size}${+ctrl}${+shift}${+alt}`;
   // A card counts only while the Glass shows and the game (or the Glass) is the foreground window.
   // tick() reads the foreground every 100 ms; at any press or release (a click elsewhere, Alt-Tab,
@@ -872,15 +876,30 @@ function sampleInput() {
     press = null;
   }
 }
-(function sampleLoop() {
+function sampleLoop() {
+  sampleTimer = undefined;
   try {
     sampleInput();
   } catch (e) {
     log("[input] " + e);
   }
-  const fast = overlayShown || gate.size > 0 || !!heldHint || !!press;
-  setTimeout(sampleLoop, fast ? SAMPLE_FAST_MS : SAMPLE_SLOW_MS);
-})();
+  const wait = sampleIntervalMs({
+    game: !!game,
+    overlayShown,
+    hasApproval: gate.hasApproval,
+    drag: !!drag,
+    press: !!press,
+    heldHint: !!heldHint,
+  });
+  sampleTimer = setTimeout(sampleLoop, wait);
+}
+function wakeSampleLoop() {
+  if (sampleTimer) {
+    clearTimeout(sampleTimer);
+    sampleLoop();
+  }
+}
+sampleLoop();
 
 // ---- render pushes ------------------------------------------------------------------------------
 // The Glass gets the render model only while it shows (once more the moment it shows again), and a
@@ -913,10 +932,14 @@ function currentModel() {
   return lastModel;
 }
 
+let lastLayoutSent: any = null;
 function sendModel() {
   if (!overlay || !hub) return;
   overlay.webContents.send("model", currentModel());
-  if (layout) overlay.webContents.send("layout", layout);
+  if (layout && layout !== lastLayoutSent) {
+    lastLayoutSent = layout;
+    overlay.webContents.send("layout", layout);
+  }
   modelSent = true;
 }
 
@@ -1165,11 +1188,17 @@ function diagnosticsReport(): string {
  * tray); it gets one the moment it shows again (createControl). */
 const panelShown = () => !!control && !control.isDestroyed() && control.isVisible() && !control.isMinimized();
 let statusTimer: NodeJS.Timeout | undefined;
+let lastStatusSent = "";
 function sendStatus() {
   if (!panelShown() || statusTimer) return;
   statusTimer = setTimeout(() => {
     statusTimer = undefined;
-    if (panelShown()) control!.webContents.send("status", statusSnapshot());
+    if (!panelShown()) return;
+    const snap = statusSnapshot();
+    const sig = JSON.stringify(snap);
+    if (sig === lastStatusSent) return;
+    lastStatusSent = sig;
+    control!.webContents.send("status", snap);
   }, 250);
 }
 
@@ -1373,7 +1402,10 @@ app.whenReady().then(async () => {
   });
   // Where the Glass painted the buttons that grant something: the only rectangles approvals use.
   ipcMain.on("painted", (e, list) => {
-    if (from(e, overlay)) gate.report(list, Date.now());
+    if (!from(e, overlay)) return;
+    const hadApproval = gate.hasApproval;
+    gate.report(list, Date.now());
+    if (!hadApproval && gate.hasApproval) wakeSampleLoop();
   });
   ipcMain.on("action", (e, a) => {
     if (!from(e, overlay) || !a || typeof a !== "object") return;
@@ -1412,6 +1444,7 @@ app.whenReady().then(async () => {
         for (const id of Object.keys(hub.backends))
           if (previous.providers?.[id]?.enabled !== false && !hub.enabled(id)) hub.providerDisabled(id);
         hub.reloadProjects(); // folders removed from config.json go too
+        providersCache = undefined;
         hub.changed("config");
         return true;
       }
@@ -1430,6 +1463,7 @@ app.whenReady().then(async () => {
         return providersNow();
       }
       case "providerLogin":
+        providersCache = undefined;
         return startLogin(String(args));
       case "providerInstall": {
         const p = providersNow().find((x) => x.id === args);
@@ -1469,6 +1503,7 @@ app.whenReady().then(async () => {
         updateVisibility();
         return paused;
       case "refresh":
+        providersCache = undefined;
         await hub.refreshExternal();
         return true;
       case "suggest": {
@@ -1564,11 +1599,15 @@ function makeAcpBackend(id: string): AcpBackend | null {
   });
 }
 
+const PROVIDERS_TTL_MS = 30_000;
 let providersCache: { at: number; list: ReturnType<typeof providerSetup> } | undefined;
-/** Installed / signed in / used, per provider — cheap file checks, cached for a few seconds. */
-function providersNow() {
-  if (!providersCache || Date.now() - providersCache.at > 4000) {
-    providersCache = { at: Date.now(), list: providerSetup((id) => cfg.providers?.[id]?.enabled !== false, cfg.providers ?? {}) };
+/** Installed / signed in / used, per provider — cached to avoid 4s sync FS scans on the main thread. */
+function providersNow(refresh = false) {
+  if (refresh || !providersCache || Date.now() - providersCache.at > PROVIDERS_TTL_MS) {
+    providersCache = {
+      at: Date.now(),
+      list: providerSetup((id) => cfg.providers?.[id]?.enabled !== false, cfg.providers ?? {}, { codexExe: cfg.codexExe, refresh }),
+    };
   }
   return providersCache.list;
 }
@@ -1622,4 +1661,5 @@ app.on("before-quit", () => {
   hub?.saveNow();
   snapshot?.writeNow({ stopping: true });
   hub?.shutdown();
+  logWriter.flushSync();
 });

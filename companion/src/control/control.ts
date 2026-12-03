@@ -60,8 +60,17 @@ const btn = (id: string, message: string | (() => string), fn: () => unknown) =>
 });
 
 let paused = false;
+let lastStatus: any = null;
+
+function setInner(id: string, html: string) {
+  const el = $(id);
+  if (el.dataset.html === html) return;
+  el.dataset.html = html;
+  el.innerHTML = html;
+}
 
 function render(s: any) {
+  lastStatus = s;
   paused = !!s.overlay?.paused;
   text("b-pause", paused ? "Resume overlay" : "Pause overlay");
   renderStatusLine(s);
@@ -278,9 +287,15 @@ $("providers").addEventListener("change", (e) => {
 });
 
 // ---- Troubleshooting ------------------------------------------------------------------------------------------
+const troubleshooting = $("troubleshooting") as HTMLDetailsElement | null;
+troubleshooting?.addEventListener("toggle", () => {
+  if (troubleshooting.open && lastStatus) renderTroubleshooting(lastStatus);
+});
+
 function renderTroubleshooting(s: any) {
+  if (troubleshooting && !troubleshooting.open) return;
   const c = s.capture ?? {};
-  $("link").innerHTML = kv([
+  setInner("link", kv([
     ["Status", s.linked ? "Linked" : s.game ? "Searching for the game link…" : "Waiting for WoW", s.linked ? "ok" : "warn"],
     ...(typeof s.doctor?.text === "string" && s.doctor.text ? [["Link doctor", s.doctor.text, s.doctor.level === "ok" ? "ok" : s.doctor.level === "warn" ? "warn" : "muted"] as [string, unknown, string]] : []),
     ["Capture", c.fps ? `${c.fps} fps · ${c.frameW}×${c.frameH}` : "—"],
@@ -290,12 +305,12 @@ function renderTroubleshooting(s: any) {
     ["Overlay", paused ? "paused" : s.overlay?.shown ? "showing" : "hidden"],
     ["Quests", String(s.threads ?? 0)],
     ...(c.error ? [["Error", c.error, "err"] as [string, unknown, string]] : []),
-  ]);
+  ]));
   const g = s.game;
   const installRow: [string, unknown, string] = ["Install", s.install ? (g ? s.install.flavor : s.install.dir) : s.installError ?? "not found", s.install ? "" : "warn"];
   const clientRow: [string, unknown, string][] = s.wow ? [["Client", s.wow.text, s.wow.level === "ok" ? "ok" : "warn"]] : [];
   const wrongRow: [string, unknown, string][] = s.wrongClient ? [["Status", `WoW is running (${s.wrongClient.exe} in ${s.wrongClient.dir}) but it isn't the Forever client. Familiar only links to WoW: Forever.`, "warn"]] : [];
-  $("game").innerHTML = g
+  setInner("game", g
     ? kv([
         ["Process", g.exe],
         ["Window", `${g.client?.width}×${g.client?.height} at ${g.client?.x},${g.client?.y}`],
@@ -303,15 +318,15 @@ function renderTroubleshooting(s: any) {
         installRow,
         ...clientRow,
       ])
-    : kv([...(wrongRow.length ? wrongRow : [["Status", "World of Warcraft is not running", "warn"] as [string, unknown, string]]), installRow, ...clientRow]);
+    : kv([...(wrongRow.length ? wrongRow : [["Status", "World of Warcraft is not running", "warn"] as [string, unknown, string]]), installRow, ...clientRow]));
   const a = s.addon ?? {};
-  $("addon").innerHTML = kv([
+  setInner("addon", kv([
     ["Character", a.char ? `${a.char} — ${a.realm}` : "— (no hello yet)"],
     ["Client", a.build ? `${a.build} (interface ${a.iface})` : "—"],
     ["Addon", a.addon ?? "—"],
     ["Panel", s.layout ? (s.layout.panel ? "open" : "closed") : "—"],
-  ]);
-  $("notes").innerHTML = (s.installNotes ?? []).map((n: string) => `<li>${esc(n)}</li>`).join("");
+  ]));
+  setInner("notes", (s.installNotes ?? []).map((n: string) => `<li>${esc(n)}</li>`).join(""));
 }
 function addLog(line: string) {
   const el = $("log");

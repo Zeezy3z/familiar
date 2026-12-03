@@ -1422,6 +1422,35 @@ describe("always-on companion and offline honesty", () => {
     saves.mockRestore();
   });
 
+  it("transient idle events (hello, toast expiry, UI tool toggles) never schedule or write threads.json; saveAsync writes once when dirty", async () => {
+    await hub.quick("claude", "@familiar idle check");
+    const id = hub.view.selected!;
+    claude.emit({ type: "tool", threadId: id, toolId: "t1", phase: "completed", name: "Read", summary: "a.ts", ok: true, output: "x" });
+    await hub.saveAsync();
+    const saves = vi.spyOn(hub as any, "scheduleSave");
+    const file = path.join(appData, "Familiar", "threads.json");
+    const beforeMtime = fs.statSync(file).mtimeMs;
+    // 20s heartbeat, toast add + expiry, UI-only tool expand/collapse, config change -> zero scheduled saves!
+    hub.handleAddon({ t: "hello", addon: "0.6.0", build: "1.0", iface: 16001, char: "Hero", realm: "Realm" });
+    hub.toast("Transient notice", "info");
+    hub.toasts[hub.toasts.length - 1].at = 0;
+    (hub as any).pruneToasts();
+    hub.action({ type: "tool", id: "t:t1" });
+    hub.changed("external");
+    hub.changed("config");
+    expect(saves).not.toHaveBeenCalled();
+    // Repeated saveAsync with unchanged persisted state skips disk I/O completely.
+    expect(await hub.saveAsync()).toBe(true);
+    expect(fs.statSync(file).mtimeMs).toBe(beforeMtime);
+    // Real persisted mutation writes asynchronously to disk via saveAsync.
+    claude.emit({ type: "title", threadId: id, title: "Updated async title" });
+    expect(saves).toHaveBeenCalled();
+    expect(await hub.saveAsync()).toBe(true);
+    const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+    expect(saved.threads.find((t: any) => t.id === id)?.title).toBe("Updated async title");
+    saves.mockRestore();
+  });
+
   it("quests idle for more than 90 days are pruned from Familiar's own store on the next start", async () => {
     await hub.quick("claude", "@familiar recent");
     const recent = hub.view.selected!;
