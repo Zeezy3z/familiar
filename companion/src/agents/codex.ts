@@ -22,6 +22,7 @@ import {
 } from "./types";
 import { resolveCommand } from "./which";
 import { StderrFilter } from "./acp";
+import { killProcessTree, type ProcessSupervisor } from "../main/job-object";
 
 /** The codex.exe to run, first found of: the `codexExe` override; `codex` on PATH — a winget/scoop
  * .exe as is, npm's codex.cmd shim resolved to the real binary in its package (spawn can't run a
@@ -91,8 +92,9 @@ class Rpc {
   onRequest: (id: number | string, method: string, params: any) => void = () => {};
   onExit: (code: number | null) => void = () => {};
 
-  constructor(exe: string, log: (s: string) => void) {
+  constructor(exe: string, log: (s: string) => void, supervisor?: ProcessSupervisor) {
     this.proc = spawn(exe, ["app-server"], { stdio: "pipe", windowsHide: true, env: process.env });
+    supervisor?.attach(this.proc.pid);
     const rl = readline.createInterface({ input: this.proc.stdout });
     rl.on("line", (line) => {
       if (!line.trim()) return;
@@ -157,11 +159,7 @@ class Rpc {
     this.proc.stdin.write(JSON.stringify(o) + "\n");
   }
   kill() {
-    try {
-      this.proc.kill();
-    } catch {
-      /* already gone */
-    }
+    killProcessTree(this.proc);
   }
 }
 
@@ -326,7 +324,7 @@ export class CodexBackend implements AgentBackend {
   private starting: Promise<BackendStatus> | null = null;
   private spawn = "0"; // per app-server process; JSON-RPC ids restart at 1 on every spawn
 
-  constructor(private opts: { exe?: string; log: (s: string) => void; version: string }) {}
+  constructor(private opts: { exe?: string; log: (s: string) => void; version: string; supervisor?: ProcessSupervisor }) {}
 
   on(h: (e: AgentEvent) => void) {
     return this.ev.on(h);
@@ -364,7 +362,7 @@ export class CodexBackend implements AgentBackend {
   private async doInit(): Promise<BackendStatus> {
     const exe = findCodexExe(this.opts.exe);
     if (!exe) throw new Error("codex.exe not found (install the Codex app or run: npm i -g @openai/codex)");
-    const rpc = new Rpc(exe, this.opts.log);
+    const rpc = new Rpc(exe, this.opts.log, this.opts.supervisor);
     this.rpc = rpc;
     this.spawn = Date.now().toString(36);
     rpc.onNotify = (m, p) => this.onNotify(m, p);

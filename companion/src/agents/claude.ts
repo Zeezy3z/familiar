@@ -1,9 +1,11 @@
 // Claude backend: Claude Code via the Agent SDK. One long-lived query (streaming input) per open
 // thread; approvals arrive through canUseTool and wait for an in-game decision. Uses
 // ANTHROPIC_API_KEY or the user's existing Claude Code sign-in; Familiar never sees credentials.
+import { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { killProcessTree, type ProcessSupervisor } from "../main/job-object";
 import { StderrFilter } from "./acp";
 import { claudeExecutable, claudeNotDownloaded, claudeSdkSpecifier } from "./claude-download";
 import { readDesktopSessions, readLiveSessions } from "./claude-desktop";
@@ -196,6 +198,7 @@ interface Live {
   fork: boolean;
   inherit: boolean; // StartOptions.inheritConfig
   q?: any; // Query
+  child?: ChildProcessWithoutNullStreams;
   input?: AsyncQueue<any>;
   running: boolean;
   approvals: Map<string, PendingApproval>;
@@ -223,7 +226,9 @@ export class ClaudeBackend implements AgentBackend {
   private live = new Map<string, Live>();
   private st: BackendStatus = { ready: false, models: [] };
 
-  constructor(private opts: { log: (s: string) => void; version: string; executable?: string; defaultModel?: string }) {}
+  constructor(
+    private opts: { log: (s: string) => void; version: string; executable?: string; defaultModel?: string; supervisor?: ProcessSupervisor },
+  ) {}
 
   on(h: (e: AgentEvent) => void) {
     return this.ev.on(h);
@@ -355,6 +360,10 @@ export class ClaudeBackend implements AgentBackend {
     const sdk = await loadSdk();
     l.input = new AsyncQueue();
     const stderrFilter = new StderrFilter();
+    // Warnings and errors only (the CLI prints config paths and MCP command lines at startup).
+    const onStderr = (s: string) => {
+      for (const line of stderrFilter.lines(s)) this.opts.log("[claude:stderr] " + line);
+    };
     const options: any = {
       cwd: l.cwd,
       permissionMode: PERMISSION_MODE[l.mode],
@@ -365,10 +374,9 @@ export class ClaudeBackend implements AgentBackend {
       allowedTools: ["WebSearch"],
       env: { ...ownEnv(process.env), CLAUDE_CODE_ENABLE_TODO_TOOLS: "1", CLAUDE_AGENT_SDK_CLIENT_APP: `familiar-wow/${this.opts.version}` },
       canUseTool: (toolName: string, input: Record<string, unknown>, opts: any) => this.canUseTool(l, toolName, input, opts),
-      // Warnings and errors only (the CLI prints config paths and MCP command lines at startup).
-      stderr: (s: string) => {
-        for (const line of stderrFilter.lines(s)) this.opts.log("[claude:stderr] " + line);
-      },
+      stderr: onStderr,
+      spawnClaudeCodeProcess: (spawnOpts: { command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv; signal: AbortSignal }) =>
+        this.spawnChild(l, spawnOpts, onStderr),
     };
     const exe = this.opts.executable || claudeExecutable(); // config override, else the downloaded binary
     if (exe) options.pathToClaudeCodeExecutable = exe;
@@ -412,6 +420,57 @@ export class ClaudeBackend implements AgentBackend {
     if (!l.chat) options.permissionMode = PERMISSION_MODE[l.mode];
     l.q = sdk.query({ prompt: l.input, options });
     this.consume(l, l.q);
+  }
+
+  /** Spawn the Claude Code CLI directly so we can attach its PID to the Windows Job Object
+   * immediately and terminate its full process tree (taskkill /T /F) on forced stop. */
+  private spawnChild(
+    l: Live,
+    spawnOpts: { command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv; signal: AbortSignal },
+    onStderr: (s: string) => void,
+  ) {
+    const child = spawn(spawnOpts.command, spawnOpts.args, {
+      cwd: spawnOpts.cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: spawnOpts.env,
+      windowsHide: true,
+    });
+    l.child = child;
+    this.opts.supervisor?.attach(child.pid);
+    child.stderr.on("data", (d) => onStderr(String(d)));
+    child.stderr.on("error", () => {});
+    const onAbort = () => {
+      killProcessTree(child);
+    };
+    if (spawnOpts.signal.aborted) onAbort();
+    else spawnOpts.signal.addEventListener("abort", onAbort, { once: true });
+    child.once("exit", () => {
+      spawnOpts.signal.removeEventListener("abort", onAbort);
+      if (l.child === child) l.child = undefined;
+    });
+    return {
+      stdin: child.stdin,
+      stdout: child.stdout,
+      get killed() {
+        return child.killed;
+      },
+      get exitCode() {
+        return child.exitCode;
+      },
+      get signalCode() {
+        return child.signalCode;
+      },
+      kill: (sig?: NodeJS.Signals) => killProcessTree(child, sig),
+      on: (event: "exit" | "error", listener: (...args: any[]) => void) => {
+        child.on(event, listener);
+      },
+      once: (event: "exit" | "error", listener: (...args: any[]) => void) => {
+        child.once(event, listener);
+      },
+      off: (event: "exit" | "error", listener: (...args: any[]) => void) => {
+        child.off(event, listener);
+      },
+    };
   }
 
   /** Without the player's configuration: the project's CLAUDE.md text as the system prompt. With

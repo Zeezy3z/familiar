@@ -53,6 +53,7 @@ import { linkDoctor } from "./doctor";
 import { trayNoticeFor } from "./notices";
 import { paintBadge, trayBadgeFor, type TrayBadge } from "./tray-badge";
 import { checkUpdate, isReleasesUrl, type CheckUpdate } from "./update";
+import { ProcessJobObject } from "./job-object";
 
 /** package.json's version, stamped in by scripts/build.mjs; Electron's own reading of it otherwise. */
 declare const __FAMILIAR_VERSION__: string | undefined;
@@ -141,6 +142,7 @@ let control: BrowserWindow | null = null;
 let cfg = loadConfig(log); // after `control`, which log() reads
 let tray: Tray | null = null;
 let hub: Hub;
+let jobObject: ProcessJobObject | null = null;
 let install: WowInstall | null = null;
 /** Why no install is known (from findWowInstall), shown in the control panel. */
 let installError: string | undefined;
@@ -1323,8 +1325,9 @@ function startClaudeDownload(why: "start" | "retry") {
 // ---- boot ---------------------------------------------------------------------------------------
 app.whenReady().then(async () => {
   log(`[boot] Familiar companion ${VERSION} (Electron ${process.versions.electron})`);
-  const claude = new ClaudeBackend({ log, version: VERSION, executable: cfg.claudeExecutable || undefined, defaultModel: cfg.claudeModel });
-  const codex = new CodexBackend({ log, version: VERSION, exe: cfg.codexExe });
+  jobObject = new ProcessJobObject({ log });
+  const claude = new ClaudeBackend({ log, version: VERSION, executable: cfg.claudeExecutable || undefined, defaultModel: cfg.claudeModel, supervisor: jobObject });
+  const codex = new CodexBackend({ log, version: VERSION, exe: cfg.codexExe, supervisor: jobObject });
   const backends: Record<string, AgentBackend> = { claude, codex };
   // Agent Client Protocol agents (Hermes, Grok Build, anything added under "providers" in
   // config.json) — only the ones actually installed.
@@ -1596,6 +1599,7 @@ function makeAcpBackend(id: string): AcpBackend | null {
     version: VERSION,
     catalog: id === "hermes" ? hermesCatalog(log) : undefined,
     approvalTimeoutSec: id === "hermes" ? 60 : undefined,
+    supervisor: jobObject ?? undefined,
   });
 }
 
@@ -1657,9 +1661,20 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", () => {
-  if (uninstalling) return; // nothing is written back after an uninstall
+  if (uninstalling) {
+    jobObject?.close();
+    return; // nothing is written back after an uninstall
+  }
   hub?.saveNow();
   snapshot?.writeNow({ stopping: true });
   hub?.shutdown();
   logWriter.flushSync();
+});
+
+app.on("will-quit", () => {
+  jobObject?.close();
+});
+
+process.on("exit", () => {
+  jobObject?.close();
 });

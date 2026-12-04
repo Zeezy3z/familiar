@@ -5,6 +5,7 @@
 import { spawn } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
+import { killProcessTree, type ProcessSupervisor } from "../main/job-object";
 import { providerLabel } from "./providers";
 import {
   AgentBackend,
@@ -44,6 +45,8 @@ export interface AcpOptions {
   catalog?: AcpCatalog;
   /** The agent denies an unanswered permission request after this many seconds (shown in game). */
   approvalTimeoutSec?: number;
+  /** Windows Job Object supervisor: attaches the spawned ACP agent process tree. */
+  supervisor?: ProcessSupervisor;
   /** Tests: talk to an in-process agent instead of spawning one. */
   connect?: () => { input: WritableStream<Uint8Array>; output: ReadableStream<Uint8Array>; kill(): void };
 }
@@ -150,6 +153,7 @@ export class AcpBackend implements AgentBackend {
         windowsHide: true,
         env: safeEnv({ ...process.env, ...this.o.env }),
       });
+      this.o.supervisor?.attach(child.pid);
       const quiet = new StderrFilter();
       child.stderr.on("data", (d) => {
         for (const line of quiet.lines(String(d))) this.o.log(`[${this.o.id}:stderr] ${line}`);
@@ -159,7 +163,9 @@ export class AcpBackend implements AgentBackend {
       io = {
         input: Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
         output: Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>,
-        kill: () => child.kill(),
+        kill: () => {
+          killProcessTree(child);
+        },
       };
     }
     this.kill = io.kill;
