@@ -20,8 +20,9 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: windows-latest
-    timeout-minutes: 30
+    name: Verify (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: companion
@@ -54,21 +55,48 @@ jobs:
             echo "::error file=companion/dist/main.js::crashReporter/autoUpdater found in the main bundle"
             exit 1
           fi
-      # The release download, built and checked the way release.yml does it (scripts/prebuilt.mjs),
-      # on pull requests and manual runs only: pushes to main skip it, and a tag (release.yml calls
-      # this workflow from a push) builds the real one.
-      # The artifact is the zip to try by hand on a PC; it is kept for 3 days.
+
+  package-windows:
+    name: Windows tests and packaging
+    # Runs on pushes to main, release tags (workflow_call from release.yml), and manual dispatch.
+    # Pull requests stay on fast 1x ubuntu-latest verify above to avoid 2x Windows billing per push.
+    needs: verify
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: companion
+        shell: bash
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: companion/package-lock.json
+      - name: Install locked application dependencies without install hooks
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Windows-specific tests
+        run: npm test
+      # Build, check, and upload the prebuilt app zip on pushes to main and manual runs.
+      # Tag runs (release.yml) build and attach the real release zip in release.yml's app job.
       - name: Build the prebuilt app zip
-        if: github.event_name != 'push'
+        if: "!startsWith(github.ref, 'refs/tags/')"
         run: node scripts/prebuilt.mjs build "$RUNNER_TEMP/app/FamiliarApp-check-windows.zip" HEAD
       - name: Check the zip and self-test it without Node
-        if: github.event_name != 'push'
+        if: "!startsWith(github.ref, 'refs/tags/')"
         run: node scripts/prebuilt.mjs check "$RUNNER_TEMP/app/FamiliarApp-check-windows.zip"
       - name: Upload the app zip for a manual test
-        if: github.event_name != 'push'
+        if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: FamiliarApp-${{ github.event.pull_request.head.sha || github.sha }}-windows
+          name: FamiliarApp-${{ github.sha }}-windows
           path: ${{ runner.temp }}/app/FamiliarApp-check-windows.zip
           if-no-files-found: error
           retention-days: 3

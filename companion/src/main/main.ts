@@ -407,7 +407,83 @@ function createTray() {
   tray.on("balloon-click", () => createControl()); // the player's own click on the notice
 }
 
+function ensureOverlay() {
+  if (!overlay || overlay.isDestroyed()) createOverlay();
+}
+
+function ensureCapture() {
+  if (!capture || capture.isDestroyed()) createCapture();
+}
+
 // ---- game tracking ------------------------------------------------------------------------------
+const TICK_ACTIVE_MS = 100;
+const TICK_IDLE_MS = 2000;
+let tickTimer: NodeJS.Timeout | undefined;
+let fgTimer: NodeJS.Timeout | undefined;
+let visStatusTimer: NodeJS.Timeout | undefined;
+let syncHeartbeatTimer: NodeJS.Timeout | undefined;
+
+function startGameTimers() {
+  if (!fgTimer) {
+    fgTimer = setInterval(() => {
+      if (fg !== lastFg) {
+        lastFg = fg;
+        if (overlayShown && overlay) {
+          try {
+            reassertTopmost(hwndFromBuffer(overlay.getNativeWindowHandle()));
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }, 250);
+  }
+  if (!visStatusTimer) {
+    visStatusTimer = setInterval(() => {
+      updateVisibility();
+      sendStatus();
+    }, 1000);
+  }
+  if (!syncHeartbeatTimer) {
+    // Tells the addon (at login / reload) that the companion is alive, even when nothing changed.
+    syncHeartbeatTimer = setInterval(() => snapshot.writeNow({ force: true }), 5 * 60_000);
+  }
+  if (!sampleTimer) sampleLoop();
+}
+
+function stopGameTimers() {
+  if (fgTimer) {
+    clearInterval(fgTimer);
+    fgTimer = undefined;
+  }
+  if (visStatusTimer) {
+    clearInterval(visStatusTimer);
+    visStatusTimer = undefined;
+  }
+  if (syncHeartbeatTimer) {
+    clearInterval(syncHeartbeatTimer);
+    syncHeartbeatTimer = undefined;
+  }
+  if (sampleTimer) {
+    clearTimeout(sampleTimer);
+    sampleTimer = undefined;
+  }
+}
+
+function scheduleTick(delayMs?: number) {
+  if (tickTimer) clearTimeout(tickTimer);
+  const wait = delayMs ?? (game ? TICK_ACTIVE_MS : TICK_IDLE_MS);
+  tickTimer = setTimeout(() => {
+    tickTimer = undefined;
+    try {
+      tick();
+    } catch (e) {
+      log("[tick] " + e);
+    }
+    scheduleTick();
+  }, wait);
+}
+
 function tick() {
   const now = Date.now();
   if (game && !isWindow(game.hwnd)) {
@@ -416,10 +492,12 @@ function tick() {
     client = frameRect = null;
     captureStarted = false;
     capture?.webContents.send("stop", null);
+    gate.setLive(false, now);
     updateVisibility();
+    stopGameTimers();
+    sendStatus();
   }
   if (!game) {
-    if (now - lastFind < 2000) return;
     lastFind = now;
     if (wrongClient && !isWindow(wrongClient.hwnd)) wrongClient = null;
     game = findGameWindow();
@@ -439,6 +517,9 @@ function tick() {
     frontAt = now;
     captureFps = FRONT_FPS; // found: wanted in front from here (wantedFps)
     log(`[wow] found ${game.exe} "${game.title}" class=${game.cls}`);
+    ensureOverlay();
+    ensureCapture();
+    startGameTimers();
     hub.wake().catch((e) => log("[hub] wake: " + e));
     // No install known yet: the running game's own folder is the install (doInstall probes with its exe path).
     if (!install) doInstall(false);
@@ -610,18 +691,6 @@ function updateVisibility() {
 }
 
 let lastFg = "0";
-setInterval(() => {
-  if (fg !== lastFg) {
-    lastFg = fg;
-    if (overlayShown && overlay) {
-      try {
-        reassertTopmost(hwndFromBuffer(overlay.getNativeWindowHandle()));
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-}, 250);
 
 // ---- addon messages -----------------------------------------------------------------------------
 function onAddonMessages(msgs: any[]) {
@@ -880,11 +949,16 @@ function sampleInput() {
 }
 function sampleLoop() {
   sampleTimer = undefined;
+  if (!game) {
+    gate.setLive(false, Date.now());
+    return;
+  }
   try {
     sampleInput();
   } catch (e) {
     log("[input] " + e);
   }
+  if (!game) return;
   const wait = sampleIntervalMs({
     game: !!game,
     overlayShown,
@@ -896,12 +970,10 @@ function sampleLoop() {
   sampleTimer = setTimeout(sampleLoop, wait);
 }
 function wakeSampleLoop() {
-  if (sampleTimer) {
-    clearTimeout(sampleTimer);
-    sampleLoop();
-  }
+  if (!game) return;
+  if (sampleTimer) clearTimeout(sampleTimer);
+  sampleLoop();
 }
-sampleLoop();
 
 // ---- render pushes ------------------------------------------------------------------------------
 // The Glass gets the render model only while it shows (once more the moment it shows again), and a
@@ -1368,8 +1440,12 @@ app.whenReady().then(async () => {
   // registry entry with the setting and removes the legacy one.
   applyLoginItem();
 
-  createOverlay();
-  createCapture();
+  // Overlay and capture BrowserWindows are created lazily when WoW is detected (saving ~200 MB RAM
+  // and 2 hidden Chromium renderers while idle). Dev mode still creates them eagerly for dev hooks.
+  if (devEnabled()) {
+    ensureOverlay();
+    ensureCapture();
+  }
   createTray();
   if (!process.argv.includes("--background")) createControl();
 
@@ -1568,13 +1644,8 @@ app.whenReady().then(async () => {
   if (devEnabled()) startDevServer();
   await hub.start();
   startClaudeDownload("start");
-  setInterval(tick, 100);
-  // Tells the addon (at login / reload) that the companion is alive, even when nothing changed.
-  setInterval(() => snapshot.writeNow({ force: true }), 5 * 60_000);
-  setInterval(() => {
-    updateVisibility();
-    sendStatus();
-  }, 1000);
+  // Probe immediately at boot; backs off to 2000 ms (0.5 Hz) when WoW is closed, 100 ms when open.
+  scheduleTick(0);
   log("[boot] ready");
 });
 
