@@ -1353,8 +1353,8 @@ export class Hub {
       // Typed a folder while picking a zone.
       const mk = text.match(/^mkdir\s+(.+)$/i);
       const p = (mk ? mk[1] : text).replace(/^"|"$/g, "").trim();
-      if (/^[a-z]:[\\/]/i.test(p) || p.startsWith("~")) {
-        let abs = path.resolve(p.replace(/^~/, process.env.USERPROFILE ?? "~"));
+      if (/^[a-z]:[\\/]/i.test(p) || p.startsWith("~") || path.isAbsolute(p)) {
+        let abs = path.resolve(p.replace(/^~/, process.env.USERPROFILE ?? process.env.HOME ?? "~"));
         if (isExcluded(abs, this.cfg())) return this.toast("That folder is on the exclusion list.", "error");
         // From the game, only inside folders you added on your PC or zones Familiar already knows.
         // (A zone organises work; it does not confine the agent.)
