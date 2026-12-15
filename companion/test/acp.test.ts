@@ -341,6 +341,8 @@ describe("AcpBackend keeps Ask first", () => {
 describe("agent stderr", () => {
   it("drops INFO/DEBUG chatter (Hermes, Grok formats), keeps warnings and errors, collapses repeats", async () => {
     const { StderrFilter } = await import("../src/agents/acp");
+    const typesMod = await import("../src/agents/types");
+    expect(typesMod.StderrFilter).toBe(StderrFilter);
     const f = new StderrFilter();
     const chunk = [
       "2026-10-07 11:43:44 [INFO] hermes_cli.plugins: Plugin 'web-exa' registered web provider: exa",

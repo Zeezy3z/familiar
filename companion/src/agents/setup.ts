@@ -12,7 +12,7 @@ import { claudeNotDownloaded } from "./claude-download";
 import { findCodexExe } from "./codex";
 import { hermesHome } from "./hermes";
 import { AcpProviderConfig, DEFAULT_ACP_PROVIDERS, providerInfo } from "./providers";
-import { resolveCommand } from "./which";
+import { CommandResolver, createCommandResolver, resolveCommand } from "./which";
 
 export interface ProviderSetup {
   id: string;
@@ -34,7 +34,7 @@ export interface ProviderSetup {
 interface Known {
   installUrl: string;
   installCommand?: string;
-  installed(): string | null;
+  installed(resolve?: CommandResolver): string | null;
   /** Why it isn't installed, when Familiar knows the fix (shown instead of "Not installed" and Install…). */
   why?(): string | undefined;
   signedIn(): boolean;
@@ -49,12 +49,12 @@ const home = os.homedir();
 const exists = (...p: string[]) => fs.existsSync(path.join(...p));
 
 let codexExeCache: { at: number; override?: string; exe: string | null } | undefined;
-function cachedCodexExe(override?: string): string | null {
+function cachedCodexExe(override?: string, resolve: CommandResolver = resolveCommand): string | null {
   const now = Date.now();
   if (codexExeCache && codexExeCache.override === override && now - codexExeCache.at < 30_000) {
     return codexExeCache.exe;
   }
-  const exe = findCodexExe(override) ?? null;
+  const exe = findCodexExe(override, resolve) ?? null;
   codexExeCache = { at: now, override, exe };
   return exe;
 }
@@ -63,7 +63,7 @@ const KNOWN: Record<string, Known> = {
   claude: {
     installUrl: "https://docs.claude.com/en/docs/claude-code/setup",
     // The Agent SDK ships its own Claude Code; the CLI is only needed to sign in.
-    installed: () => (claudeNotDownloaded() ? null : resolveCommand("claude") ?? "sdk"),
+    installed: (resolve = resolveCommand) => (claudeNotDownloaded() ? null : resolve("claude") ?? "sdk"),
     why: claudeNotDownloaded,
     signedIn: () => exists(home, ".claude", ".credentials.json") || !!process.env.ANTHROPIC_API_KEY,
     how: "ANTHROPIC_API_KEY, or your installed Claude Code's existing sign-in",
@@ -73,7 +73,7 @@ const KNOWN: Record<string, Known> = {
     installUrl: "https://openai.com/codex/",
     installCommand: "npm i -g @openai/codex",
     // Same resolver the backend runs: override, CLI on PATH (winget/scoop/npm), then the Codex app.
-    installed: () => cachedCodexExe(peekConfig().codexExe),
+    installed: (resolve = resolveCommand) => cachedCodexExe(peekConfig().codexExe, resolve),
     signedIn: () => exists(process.env.CODEX_HOME || path.join(home, ".codex"), "auth.json") || !!process.env.OPENAI_API_KEY,
     how: "Codex app or `npm i -g @openai/codex`; signs in with a ChatGPT account or OPENAI_API_KEY",
     found: "Codex",
@@ -81,7 +81,7 @@ const KNOWN: Record<string, Known> = {
   },
   hermes: {
     installUrl: "https://hermes-agent.nousresearch.com/",
-    installed: () => resolveCommand("hermes"),
+    installed: (resolve = resolveCommand) => resolve("hermes"),
     signedIn: () => exists(hermesHome(), "auth.json") || exists(hermesHome(), ".env"),
     how: "Nous Portal, OpenRouter, Anthropic, OpenAI, xAI or a local model (set up in Hermes)",
     login: (exe) => [exe, "setup"],
@@ -89,7 +89,7 @@ const KNOWN: Record<string, Known> = {
   grok: {
     installUrl: "https://x.ai/cli",
     installCommand: "winget install -e --id xAI.GrokBuild",
-    installed: () => resolveCommand("grok"),
+    installed: (resolve = resolveCommand) => resolve("grok"),
     signedIn: () => exists(process.env.GROK_HOME ?? path.join(home, ".grok"), "auth.json") || !!process.env.XAI_API_KEY,
     how: "Grok / SuperGrok account (browser sign-in) or XAI_API_KEY",
     login: (exe) => [exe, "login"],
@@ -109,13 +109,14 @@ export function providerSetup(
   opts?: { codexExe?: string; refresh?: boolean },
 ): ProviderSetup[] {
   if (opts?.refresh) codexExeCache = undefined;
+  const resolve = createCommandResolver();
   const ids = [...new Set(["claude", "codex", ...Object.keys(DEFAULT_ACP_PROVIDERS), ...Object.keys(custom)])];
   return ids.map((id) => {
     const info = providerInfo(id);
     const k = KNOWN[id];
     if (!k) {
       const cmd = custom[id]?.command ?? "";
-      const installed = !!resolveCommand(cmd);
+      const installed = !!resolve(cmd);
       return {
         id,
         label: custom[id]?.label ?? info.label,
@@ -126,7 +127,7 @@ export function providerSetup(
         canLogin: false,
       };
     }
-    const exe = id === "codex" && opts && "codexExe" in opts ? cachedCodexExe(opts.codexExe) : k.installed();
+    const exe = id === "codex" && opts && "codexExe" in opts ? cachedCodexExe(opts.codexExe, resolve) : k.installed(resolve);
     const signedIn = !!exe && k.signedIn();
     const why = exe ? undefined : k.why?.();
     return {

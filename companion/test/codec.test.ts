@@ -31,40 +31,95 @@ function render(
   const pitch = opts.pitch ?? 4;
   const ox = opts.x ?? 0,
     oy = opts.y ?? 0;
+  const bg0 = opts.bg ?? 30;
+  const bg1 = bg0 + 10;
+  const bg2 = bg0 + 5;
   const data = new Uint8ClampedArray(w * h * 4);
-  for (let i = 0; i < w * h; i++) {
-    data[i * 4] = opts.bg ?? 30;
-    data[i * 4 + 1] = (opts.bg ?? 30) + 10;
-    data[i * 4 + 2] = (opts.bg ?? 30) + 5;
-    data[i * 4 + 3] = 255;
+  for (let i = 0; i < data.length; i += 4) {
+    data[i] = bg0;
+    data[i + 1] = bg1;
+    data[i + 2] = bg2;
+    data[i + 3] = 255;
   }
   const g = opts.gamma ?? 1;
+  const noise = opts.noise ?? 0;
+  const L = opts.levels;
+  const cellR = new Uint8Array(cols * rows);
+  const cellG = new Uint8Array(cols * rows);
+  const cellB = new Uint8Array(cols * rows);
+  for (let ci = 0; ci < cols * rows; ci++) {
+    const v = cells[ci];
+    if (v < 0) {
+      if (L && v <= -3 && v >= -6) {
+        const lv = L[-v - 3];
+        cellR[ci] = lv;
+        cellG[ci] = lv;
+        cellB[ci] = lv;
+      } else {
+        const rgb = finderRgb(-v - 1);
+        cellR[ci] = rgb[0];
+        cellG[ci] = rgb[1];
+        cellB[ci] = rgb[2];
+      }
+    } else {
+      const rgb = symbolToRgb(v);
+      if (L) {
+        cellR[ci] = L[LEVELS.indexOf(rgb[0] as 0)];
+        cellG[ci] = L[LEVELS.indexOf(rgb[1] as 0)];
+        cellB[ci] = L[LEVELS.indexOf(rgb[2] as 0)];
+      } else {
+        cellR[ci] = rgb[0];
+        cellG[ci] = rgb[1];
+        cellB[ci] = rgb[2];
+      }
+    }
+  }
+  const S = 3;
+  const invS = 1 / S;
+  const invSPitch = invS / pitch;
+  const pyMin = Math.max(0, Math.floor(oy) - 1);
+  const pyMax = Math.min(h - 1, Math.ceil(oy + rows * pitch) + 1);
+  const pxMin = Math.max(0, Math.floor(ox) - 1);
+  const pxMax = Math.min(w - 1, Math.ceil(ox + cols * pitch) + 1);
   const tone = (v: number) => Math.round(255 * Math.pow(v / 255, g));
-  for (let py = 0; py < h; py++) {
-    for (let pxx = 0; pxx < w; pxx++) {
+  for (let py = pyMin; py <= pyMax; py++) {
+    const fy0 = (py + 0.5 * invS - oy) / pitch;
+    const fy1 = fy0 + invSPitch;
+    const fy2 = fy1 + invSPitch;
+    const iy0 = fy0 >= 0 && fy0 < rows ? Math.floor(fy0) * cols : -1;
+    const iy1 = fy1 >= 0 && fy1 < rows ? Math.floor(fy1) * cols : -1;
+    const iy2 = fy2 >= 0 && fy2 < rows ? Math.floor(fy2) * cols : -1;
+    if (iy0 < 0 && iy1 < 0 && iy2 < 0) continue;
+    for (let pxx = pxMin; pxx <= pxMax; pxx++) {
       // Area-sample the pixel against the cell grid (simulates non-integer UI scale blending).
-      let acc = [0, 0, 0],
-        cover = 0;
-      const S = 3;
-      for (let sy = 0; sy < S; sy++)
-        for (let sx = 0; sx < S; sx++) {
-          const fx = (pxx + (sx + 0.5) / S - ox) / pitch;
-          const fy = (py + (sy + 0.5) / S - oy) / pitch;
-          if (fx < 0 || fy < 0 || fx >= cols || fy >= rows) continue;
-          const v = cells[Math.floor(fy) * cols + Math.floor(fx)];
-          const L = opts.levels;
-          const rgb = v < 0 ? (L && v <= -3 && v >= -6 ? [L[-v - 3], L[-v - 3], L[-v - 3]] : finderRgb(-v - 1)) : L ? symbolToRgb(v).map((c) => L[LEVELS.indexOf(c as 0)]) : symbolToRgb(v);
-          acc = acc.map((a, k) => a + rgb[k]);
-          cover++;
-        }
+      const fx0 = (pxx + 0.5 * invS - ox) / pitch;
+      const fx1 = fx0 + invSPitch;
+      const fx2 = fx1 + invSPitch;
+      const ix0 = fx0 >= 0 && fx0 < cols ? Math.floor(fx0) : -1;
+      const ix1 = fx1 >= 0 && fx1 < cols ? Math.floor(fx1) : -1;
+      const ix2 = fx2 >= 0 && fx2 < cols ? Math.floor(fx2) : -1;
+      let a0 = 0, a1 = 0, a2 = 0, cover = 0;
+      if (iy0 >= 0) {
+        if (ix0 >= 0) { const ci = iy0 + ix0; a0 += cellR[ci]; a1 += cellG[ci]; a2 += cellB[ci]; cover++; }
+        if (ix1 >= 0) { const ci = iy0 + ix1; a0 += cellR[ci]; a1 += cellG[ci]; a2 += cellB[ci]; cover++; }
+        if (ix2 >= 0) { const ci = iy0 + ix2; a0 += cellR[ci]; a1 += cellG[ci]; a2 += cellB[ci]; cover++; }
+      }
+      if (iy1 >= 0) {
+        if (ix0 >= 0) { const ci = iy1 + ix0; a0 += cellR[ci]; a1 += cellG[ci]; a2 += cellB[ci]; cover++; }
+        if (ix1 >= 0) { const ci = iy1 + ix1; a0 += cellR[ci]; a1 += cellG[ci]; a2 += cellB[ci]; cover++; }
+        if (ix2 >= 0) { const ci = iy1 + ix2; a0 += cellR[ci]; a1 += cellG[ci]; a2 += cellB[ci]; cover++; }
+      }
+      if (iy2 >= 0) {
+        if (ix0 >= 0) { const ci = iy2 + ix0; a0 += cellR[ci]; a1 += cellG[ci]; a2 += cellB[ci]; cover++; }
+        if (ix1 >= 0) { const ci = iy2 + ix1; a0 += cellR[ci]; a1 += cellG[ci]; a2 += cellB[ci]; cover++; }
+        if (ix2 >= 0) { const ci = iy2 + ix2; a0 += cellR[ci]; a1 += cellG[ci]; a2 += cellB[ci]; cover++; }
+      }
       if (!cover) continue;
       const o = (py * w + pxx) * 4;
-      for (let k = 0; k < 3; k++) {
-        const base = data[o + k];
-        const mixed = (acc[k] + base * (S * S - cover)) / (S * S);
-        const n = opts.noise ? (Math.random() - 0.5) * 2 * opts.noise : 0;
-        data[o + k] = Math.max(0, Math.min(255, tone(mixed) + n));
-      }
+      const bgWeight = 9 - cover;
+      data[o] = Math.max(0, Math.min(255, tone((a0 + bg0 * bgWeight) / 9) + (noise ? (Math.random() - 0.5) * 2 * noise : 0)));
+      data[o + 1] = Math.max(0, Math.min(255, tone((a1 + bg1 * bgWeight) / 9) + (noise ? (Math.random() - 0.5) * 2 * noise : 0)));
+      data[o + 2] = Math.max(0, Math.min(255, tone((a2 + bg2 * bgWeight) / 9) + (noise ? (Math.random() - 0.5) * 2 * noise : 0)));
     }
   }
   return { width: w, height: h, data };
@@ -75,29 +130,32 @@ function i420(img: Rgba): Rgba {
   const { width: w, height: h, data } = img;
   const Y = new Float32Array(w * h), U = new Float32Array(w * h), V = new Float32Array(w * h);
   for (let i = 0; i < w * h; i++) {
-    const r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2];
+    const o = i * 4;
+    const r = data[o], g = data[o + 1], b = data[o + 2];
     Y[i] = 16 + 0.257 * r + 0.504 * g + 0.098 * b;
     U[i] = 128 - 0.148 * r - 0.291 * g + 0.439 * b;
     V[i] = 128 + 0.439 * r - 0.368 * g - 0.071 * b;
   }
   const out = new Uint8ClampedArray(w * h * 4);
-  for (let y = 0; y < h; y++)
+  for (let y = 0; y < h; y++) {
+    const by = y & ~1;
+    const by1 = Math.min(h - 1, by + 1);
+    const row0 = by * w, row1 = by1 * w, yOff = y * w;
     for (let x = 0; x < w; x++) {
-      const bx = x & ~1, by = y & ~1;
-      let u = 0, v = 0;
-      for (const [dx, dy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-        const j = Math.min(h - 1, by + dy) * w + Math.min(w - 1, bx + dx);
-        u += U[j] / 4;
-        v += V[j] / 4;
-      }
-      const yy = Math.round(Y[y * w + x]), uu = Math.round(u), vv = Math.round(v);
+      const bx = x & ~1;
+      const bx1 = Math.min(w - 1, bx + 1);
+      const j00 = row0 + bx, j10 = row0 + bx1, j01 = row1 + bx, j11 = row1 + bx1;
+      const u = U[j00] / 4 + U[j10] / 4 + U[j01] / 4 + U[j11] / 4;
+      const v = V[j00] / 4 + V[j10] / 4 + V[j01] / 4 + V[j11] / 4;
+      const yy = Math.round(Y[yOff + x]), uu = Math.round(u), vv = Math.round(v);
       const c = yy - 16, dd = uu - 128, e = vv - 128;
-      const o = (y * w + x) * 4;
+      const o = (yOff + x) * 4;
       out[o] = 1.164 * c + 1.596 * e;
       out[o + 1] = 1.164 * c - 0.392 * dd - 0.813 * e;
       out[o + 2] = 1.164 * c + 2.017 * dd;
       out[o + 3] = 255;
     }
+  }
   return { width: w, height: h, data: out };
 }
 
@@ -224,12 +282,15 @@ function cut(img: Rgba, b: { x: number; y: number; w: number; h: number }): View
 }
 /** A game-like frame: muted noisy scenery. */
 function scenery(w: number, h: number, seed = 1): Rgba {
-  const rand = rng(seed);
+  let s = seed;
   const data = new Uint8ClampedArray(w * h * 4);
   for (let i = 0; i < data.length; i += 4) {
-    data[i] = 70 + rand() * 60;
-    data[i + 1] = 55 + rand() * 50;
-    data[i + 2] = 40 + rand() * 40;
+    s = (s * 1664525 + 1013904223) >>> 0;
+    data[i] = 70 + (s / 4294967296) * 60;
+    s = (s * 1664525 + 1013904223) >>> 0;
+    data[i + 1] = 55 + (s / 4294967296) * 50;
+    s = (s * 1664525 + 1013904223) >>> 0;
+    data[i + 2] = 40 + (s / 4294967296) * 40;
     data[i + 3] = 255;
   }
   return { width: w, height: h, data };
@@ -477,3 +538,33 @@ function luaStr(s: string): string {
   const bytes = Buffer.from(s, "utf8");
   return '"' + Array.from(bytes, (b) => "\\" + b.toString().padStart(3, "0")).join("") + '"';
 }
+
+describe("decoder sweep prefilter invariants", () => {
+  it("decodes strips embedded in dense magenta/green clutter at fractional pitches and tight boundary offsets", () => {
+    const w = 960, h = 400;
+    const bg = scenery(w, h, 42);
+    for (let y = 10; y < 350; y += 20) {
+      for (let x = 20; x < 900; x += 60) {
+        for (let dy = 0; dy < 4; dy++) {
+          for (let dx = 0; dx < 4; dx++) {
+            const om = ((y + dy) * w + x + dx) * 4;
+            bg.data[om] = 240; bg.data[om + 1] = 0; bg.data[om + 2] = 240;
+            const og = ((y + dy) * w + x + 4 + dx) * 4;
+            bg.data[og] = 0; bg.data[og + 1] = 240; bg.data[og + 2] = 0;
+          }
+        }
+      }
+    }
+    const text = "prefilter boundary parity check";
+    for (const [pitch, ox, oy, sub] of [[3.25, 100.75, 180.25, false], [3.99, 210.6, 220.4, true], [4.125, 310.2, 260.8, true], [5.5, 420.9, 310.9, true]] as const) {
+      const copy: Rgba = { width: w, height: h, data: new Uint8ClampedArray(bg.data) };
+      const raw = render(encodeFrameCells(frame(text)), 64, 4, { pitch, x: 2 + (ox % 1), y: 2 + (oy % 1), w: 400, h: 40 });
+      const strip = sub ? i420(raw) : raw;
+      paste(copy, strip, Math.floor(ox), Math.floor(oy));
+      const d = new StripDecoder({ searchEveryMs: 0, budgetMs: 500 });
+      const res = d.decode(copy);
+      expect(res.ok, `pitch=${pitch} reason=${!res.ok && res.reason}`).toBe(true);
+      if (res.ok) expect(dec.decode(res.frame.payload)).toBe(text);
+    }
+  });
+});

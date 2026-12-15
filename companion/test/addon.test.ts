@@ -48,7 +48,7 @@ const last = (t: string) => [...messages].reverse().find((m) => m.t === t);
 
 beforeAll(() => {
   vm = new LuaVM();
-  vm.run(fs.readFileSync(path.join(__dirname, "wowmock.lua"), "utf8"));
+  vm.runFile(path.join(__dirname, "wowmock.lua"));
   vm.loadAddon(...tocFiles);
   vm.run(`
     local orig = NS.Link.Step
@@ -406,7 +406,7 @@ describe("Familiar addon (headless)", () => {
 // Each boot uses its own mocked character SavedVariables; account-wide settings remain separate.
 function draftBoot(saved = "", beforeLogin = "") {
   const state = new LuaVM();
-  state.run(fs.readFileSync(path.join(__dirname, "wowmock.lua"), "utf8"));
+  state.runFile(path.join(__dirname, "wowmock.lua"));
   state.run(saved);
   state.loadAddon(...tocFiles);
   state.run(beforeLogin);
@@ -877,7 +877,7 @@ describe("responsiveness: priority, drag, resize grip", () => {
     vm.run(`NS.UI.SetFocusMode(false) FamiliarComposer:SetText("")`);
     // A fresh addon instance reads full-size saved settings, never the session focus rectangle.
     const fresh = new LuaVM();
-    fresh.run(fs.readFileSync(path.join(__dirname, "wowmock.lua"), "utf8"));
+    fresh.runFile(path.join(__dirname, "wowmock.lua"));
     fresh.loadAddon(...tocFiles);
     fresh.run(`MOCK.event("ADDON_LOADED", "Familiar") MOCK.event("PLAYER_LOGIN")`);
     expect(fresh.run(`return tostring(NS.UI.focusMode) .. ":" .. tostring(FamiliarFrame:GetWidth())`)).toBe("false:720");
@@ -1258,5 +1258,171 @@ describe("minimap button rect (layout.mini)", () => {
     const hidden = draftBoot();
     hidden.run(`FamiliarMinimapButton:Hide()`);
     expect(diag(hidden)).toMatch(/minimap: hidden$/);
+  });
+});
+
+describe("performance & correctness regressions (addon)", () => {
+  it("dirty-cell paint matches full frame colors/visibility across idle <-> full transitions and O(1) queue ordering", () => {
+    const tr = new LuaVM();
+    tr.runFile(path.join(__dirname, "wowmock.lua"));
+    tr.loadAddon("Json.lua", "Link.lua");
+    tr.run(`
+      NS.Guard = function(_, f) return f end
+      texCalls = { color = 0, show = 0, hide = 0 }
+      allTex = {}
+      local origCreateFrame = CreateFrame
+      function CreateFrame(...)
+        local f = origCreateFrame(...)
+        local origCT = f.CreateTexture
+        function f:CreateTexture(...)
+          local t = origCT(self, ...)
+          allTex[#allTex + 1] = t
+          local sc, sh, hd = t.SetColorTexture, t.Show, t.Hide
+          t.SetColorTexture = function(s, r, g, b, a) texCalls.color = texCalls.color + 1; return sc(s, r, g, b, a) end
+          t.Show = function(s) texCalls.show = texCalls.show + 1; return sh(s) end
+          t.Hide = function(s) texCalls.hide = texCalls.hide + 1; return hd(s) end
+          return t
+        end
+        return f
+      end
+      NS.Link.Init()
+      lastStepped = nil
+      local origStep = NS.Link.Step
+      NS.Link.Step = function(now)
+        local cells, cols, rows = origStep(now)
+        if cells then lastStepped = { cells = cells, cols = cols, rows = rows } end
+        return cells, cols, rows
+      end
+      MOCK.advance(0.1)
+    `);
+    expect(Number(tr.run(`local vis = 0; for i = 1, 256 do if allTex[i]:IsShown() then vis = vis + 1 end end; return vis`))).toBe(32);
+
+    tr.run(`texCalls = { color = 0, show = 0, hide = 0 } MOCK.advance(1.1)`);
+    const idleDelta = JSON.parse(tr.run(`return string.format('{"color":%d,"show":%d,"hide":%d}', texCalls.color, texCalls.show, texCalls.hide)`));
+    expect(idleDelta.show).toBe(0);
+    expect(idleDelta.hide).toBe(0);
+    expect(idleDelta.color).toBeLessThan(16);
+
+    // Enqueue background then urgent with key coalescing; urgent must preempt background and coalesce stale key.
+    tr.run(`
+      NS.Link.Enqueue('{"t":"bg","n":1}')
+      NS.Link.Enqueue('{"t":"bg","n":2}')
+      NS.Link.Enqueue('{"t":"layout","v":1}', { key = "layout", urgent = true })
+      NS.Link.Enqueue('{"t":"layout","v":2}', { key = "layout", urgent = true })
+    `);
+    expect(Number(tr.run(`return NS.Link.QueueDepth()`))).toBe(3);
+
+    tr.run(`MOCK.advance(0.2)`); // pops urgent layout v2 (first 64x4 frame)
+    const mismatch64 = tr.run(`
+      local cells, cols, rows = lastStepped.cells, lastStepped.cols, lastStepped.rows
+      if cols ~= 64 or rows ~= 4 then return "bad-dims:" .. cols .. "x" .. rows end
+      for r = 0, rows - 1 do
+        for c = 0, cols - 1 do
+          local tex = allTex[r * 64 + c + 1]
+          if not tex:IsShown() then return "hidden:" .. r .. "," .. c end
+          local sym = cells[r * cols + c + 1]
+          local er, eg, eb
+          if sym < 0 then er, eg, eb = NS.Link.FinderColor(-sym) else er, eg, eb = NS.Link.symbolColor(sym) end
+          local col = tex.__color
+          if math.abs(col[1] - er) > 1e-6 or math.abs(col[2] - eg) > 1e-6 or math.abs(col[3] - eb) > 1e-6 then
+            return "color:" .. r .. "," .. c
+          end
+        end
+      end
+      return "ok"
+    `);
+    expect(mismatch64).toBe("ok");
+
+    // Finish draining queue back to idle and confirm rows 1..3 hide while row 0 stays exact.
+    tr.run(`MOCK.advance(1.5)`);
+    expect(Number(tr.run(`return NS.Link.QueueDepth()`))).toBe(0);
+    const mismatchIdle = tr.run(`
+      local cells, cols, rows = lastStepped.cells, lastStepped.cols, lastStepped.rows
+      if cols ~= 32 or rows ~= 1 then return "bad-idle:" .. cols .. "x" .. rows end
+      for r = 0, 3 do
+        for c = 0, 63 do
+          local tex = allTex[r * 64 + c + 1]
+          if r == 0 and c < 32 then
+            if not tex:IsShown() then return "hidden-idle:" .. c end
+            local sym = cells[c + 1]
+            local er, eg, eb
+          if sym < 0 then er, eg, eb = NS.Link.FinderColor(-sym) else er, eg, eb = NS.Link.symbolColor(sym) end
+            local col = tex.__color
+            if math.abs(col[1] - er) > 1e-6 or math.abs(col[2] - eg) > 1e-6 or math.abs(col[3] - eb) > 1e-6 then
+              return "color-idle:" .. c
+            end
+          elseif tex:IsShown() then
+            return "visible-unused:" .. r .. "," .. c
+          end
+        end
+      end
+      return "ok"
+    `);
+    expect(mismatchIdle).toBe("ok");
+
+    // Verify urgent order preempts queued background and respects in-flight coalescing guard.
+    const poppedPayloads = tr.run(`
+      local seen = {}
+      local origEncode = NS.Link.encodeFrame
+      NS.Link.encodeFrame = function(cols, rows, seq, flags, msgId, idx, count, payload)
+        if payload ~= "" then seen[#seen + 1] = payload end
+        return origEncode(cols, rows, seq, flags, msgId, idx, count, payload)
+      end
+      NS.Link.Enqueue('bgA')
+      NS.Link.Enqueue('urg1', { urgent = true, key = "k" })
+      NS.Link.Enqueue('urg2', { urgent = true, key = "k" })
+      NS.Link.Enqueue('bgB')
+      NS.Link.Enqueue('urg3', { urgent = true })
+      MOCK.advance(1.5)
+      return table.concat(seen, ",")
+    `);
+    expect(poppedPayloads).toBe("urg2,urg3,bgA,bgB");
+  });
+
+  it("row hover tracking highlights hovered row, switches rows, and clears on leave or hide", () => {
+    const state = new LuaVM();
+    state.runFile(path.join(__dirname, "wowmock.lua"));
+    state.run(`
+      capturedRows = {}
+      local origCreateFrame = CreateFrame
+      function CreateFrame(kind, name, parent, template)
+        local f = origCreateFrame(kind, name, parent, template)
+        if not name and NS.UI and NS.UI.listPane and parent == NS.UI.listPane.content then
+          capturedRows[#capturedRows + 1] = f
+        end
+        return f
+      end
+    `);
+    state.loadAddon(...tocFiles);
+    state.run(`
+      MOCK.event("ADDON_LOADED", "Familiar")
+      MOCK.event("PLAYER_LOGIN")
+      SlashCmdList.FAMILIAR("")
+      NS.UI.listPane.content:SetSize(220, 120)
+      MOCK.advance(0.1)
+      local lp = NS.UI.listPane
+      local rowSet = {}
+      for _, r in ipairs(capturedRows) do rowSet[r] = true end
+      lp.IsMouseOver = function(s) return MOCK.mouseOver == s or rowSet[MOCK.mouseOver] == true end
+    `);
+    const hoverRes = state.run(`
+      assert(#capturedRows >= 2)
+      MOCK.mouseOver = capturedRows[1]
+      MOCK.advance(0.05)
+      local a1, a2 = capturedRows[1].hl:IsShown(), capturedRows[2].hl:IsShown()
+      MOCK.mouseOver = capturedRows[2]
+      MOCK.advance(0.05)
+      local b1, b2 = capturedRows[1].hl:IsShown(), capturedRows[2].hl:IsShown()
+      MOCK.mouseOver = nil
+      MOCK.advance(0.05)
+      local c1, c2 = capturedRows[1].hl:IsShown(), capturedRows[2].hl:IsShown()
+      MOCK.mouseOver = capturedRows[1]
+      MOCK.advance(0.05)
+      local d1 = capturedRows[1].hl:IsShown()
+      NS.UI.listPane.content:Hide()
+      local e1 = capturedRows[1].hl:IsShown()
+      return string.format("%s,%s|%s,%s|%s,%s|%s|%s", tostring(a1), tostring(a2), tostring(b1), tostring(b2), tostring(c1), tostring(c2), tostring(d1), tostring(e1))
+    `);
+    expect(hoverRes).toBe("true,false|false,true|false,false|true|false");
   });
 });

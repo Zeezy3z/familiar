@@ -466,11 +466,13 @@ export class Hub {
         this.log(`[${b.kind}] listThreads: ${e}`);
         continue;
       }
+      const liveNative = new Set<string>();
+      for (const h of this.threads.values()) if (h.nativeId) liveNative.add(`${h.agent}:${h.nativeId}`);
       for (const t of list) {
         const ref = `${t.agent}:${t.nativeId}`;
         if ((t.cwd && isExcluded(t.cwd, c)) || known.has(ref) || this.hidden.has(ref)) continue;
         if (!t.cwd && (t.agent === "claude" || t.agent === "codex")) continue; // folder-less: Hermes desktop/bot chats
-        if ([...this.threads.values()].some((h) => h.agent === t.agent && h.nativeId === t.nativeId)) continue; // adopted meanwhile
+        if (liveNative.has(ref)) continue; // adopted meanwhile
         const reason = this.pinned.has(ref) || t.starred ? "pinned" : t.running ? "running" : t.updatedAt >= since ? "recent" : undefined;
         if (!reason) continue;
         if (reason === "recent" && t.automated) continue;
@@ -499,10 +501,11 @@ export class Hub {
    * threads), so an added or removed folder shows in the next pick without a restart. */
   reloadProjects() {
     const fresh = new ProjectRegistry(this.cfg);
-    fresh.scanRoots();
-    for (const t of this.threads.values()) if (t.kind !== "tutorial") fresh.add(t.cwd, t.updatedAt);
+    const optOutCache = new Map<string, boolean>();
+    fresh.scanRoots(optOutCache);
+    for (const t of this.threads.values()) if (t.kind !== "tutorial") fresh.add(t.cwd, t.updatedAt, optOutCache);
     for (const x of this.external.values()) {
-      if (x.projectCwd || x.cwd) fresh.add(x.projectCwd ?? x.cwd, x.updatedAt);
+      if (x.projectCwd || x.cwd) fresh.add(x.projectCwd ?? x.cwd, x.updatedAt, optOutCache);
       else fresh.chats(x.updatedAt);
     }
     this.projects = fresh;
@@ -1444,9 +1447,20 @@ export class Hub {
     }
     const n = normPath(path.join(realPath(real), rest));
     const c = this.cfg();
-    return [...c.projectRoots, ...c.projects, ...this.projects.list().map((p) => p.path)]
-      .map((b) => normPath(realPath(b)))
-      .some((b) => n === b || n.startsWith(b + "\\"));
+    const matches = (b: string) => {
+      const nb = normPath(realPath(b));
+      return n === nb || n.startsWith(nb + "\\");
+    };
+    for (const b of c.projectRoots) if (matches(b)) return true;
+    for (const b of c.projects) if (matches(b)) return true;
+    for (let d = n; d; ) {
+      const proj = this.projects.get(d);
+      if (proj && proj.key !== CHATS_KEY && matches(proj.path)) return true;
+      const slash = d.lastIndexOf("\\");
+      if (slash <= 0) break;
+      d = d.slice(0, slash);
+    }
+    return false;
   }
 
   /** The control panel sets the open quest's mode; the game never does. A quest still being
@@ -1762,7 +1776,7 @@ export class Hub {
         break;
       case "delta": {
         const id = e.channel === "reasoning" ? `r:${e.itemId}` : `a:${e.itemId}`;
-        let entry = t.entries.find((x) => x.id === id);
+        let entry = findEntryById(t.entries, id);
         if (!entry) {
           entry = { id, kind: e.channel === "reasoning" ? "reasoning" : "assistant", text: "", at: Date.now(), streaming: true };
           t.entries.push(entry);
@@ -1773,7 +1787,7 @@ export class Hub {
       }
       case "message": {
         const id = `a:${e.itemId}`;
-        const entry = t.entries.find((x) => x.id === id);
+        const entry = findEntryById(t.entries, id);
         if (entry) {
           entry.text = e.text;
           entry.streaming = false;
@@ -1784,7 +1798,7 @@ export class Hub {
       }
       case "tool": {
         const id = `t:${e.toolId}`;
-        let entry = t.entries.find((x) => x.id === id);
+        let entry = findEntryById(t.entries, id);
         if (!entry && e.phase === "completed" && !e.name) break; // result for a tool we never showed
         if (!entry) {
           entry = { id, kind: "tool", name: e.name, text: e.summary, at: Date.now(), status: "running" };
@@ -1827,7 +1841,11 @@ export class Hub {
         if (e.cut) this.alertPc();
         break;
       case "approvalResolved": {
-        const entry = t.entries.find((x) => x.requestId === e.requestId && x.approval === "pending");
+        let entry: Entry | undefined;
+        for (let i = t.entries.length - 1; i >= 0; i--) {
+          const x = t.entries[i];
+          if (x.requestId === e.requestId && x.approval === "pending") { entry = x; break; }
+        }
         if (entry && entry.approval === "pending") settle(entry, "expired");
         this.refreshStatus(t);
         break;
@@ -2078,6 +2096,11 @@ function settle(e: Entry, approval: NonNullable<Entry["approval"]>) {
  * A cut card always says why it matters most: it can only be approved on the PC. */
 function refuse(e: Entry | undefined, why: Refusal) {
   if (e?.kind === "approval" && e.approval === "pending") e.refused = { why: e.cut ? "cut" : why, at: Date.now() };
+}
+
+function findEntryById(entries: Entry[], id: string): Entry | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) if (entries[i].id === id) return entries[i];
+  return undefined;
 }
 
 function stripUndef(o: any) {

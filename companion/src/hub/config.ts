@@ -115,7 +115,7 @@ export const DEFAULT_CONFIG: Config = {
   hermesBotSessions: false,
 };
 
-const appDataPath = () => path.join(process.env.APPDATA ?? path.join(process.env.USERPROFILE ?? ".", "AppData", "Roaming"), "Familiar");
+export const appDataPath = () => path.join(process.env.APPDATA ?? path.join(process.env.USERPROFILE ?? ".", "AppData", "Roaming"), "Familiar");
 
 export function appDataDir(): string {
   const dir = appDataPath();

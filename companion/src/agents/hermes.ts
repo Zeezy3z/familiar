@@ -92,7 +92,12 @@ export function hermesCatalog(
               LIMIT 400`,
           )
           .all(...HIDDEN_SOURCES, ...(bots ? [] : LOCAL_SOURCES)) as unknown as Row[];
-        const byId = new Map(rows.map((r) => [r.id, r]));
+        const byId = new Map<string, Row>();
+        const byParent = new Map<string, Row>();
+        for (const r of rows) {
+          byId.set(r.id, r);
+          if (r.parent_session_id && !byParent.has(r.parent_session_id)) byParent.set(r.parent_session_id, r);
+        }
         const out: ThreadInfo[] = [];
         for (const r of rows) {
           const mc = parseJson(r.model_config);
@@ -100,7 +105,7 @@ export function hermesCatalog(
           const parent = r.parent_session_id ? byId.get(r.parent_session_id) : undefined;
           if (parent?.end_reason === "compression") continue; // shown as part of its root conversation
           sources.set(r.id, r.source);
-          const last = Math.max(chainLast(r, rows), toMs(r.started_at));
+          const last = Math.max(chainLast(r, byParent), toMs(r.started_at));
           const cwd = r.cwd || (typeof mc?.cwd === "string" ? mc.cwd : "");
           if (q.cwd && cwd.toLowerCase() !== q.cwd.toLowerCase()) continue;
           const title = (r.title || textOf(r.first_user) || "(untitled)").split(/\r?\n/)[0].slice(0, 90);
@@ -135,26 +140,45 @@ export function hermesCatalog(
         if (!hermesSessionShown(src?.source, botSessions())) return []; // a bot session, not opted in
         // Follow compression continuations so the whole conversation reads as one.
         const chain = [nativeId];
+        const reasonStmt = db.prepare("SELECT end_reason FROM sessions WHERE id = ?");
+        const nextStmt = db.prepare("SELECT id FROM sessions WHERE parent_session_id = ? ORDER BY started_at LIMIT 1");
         for (let i = 0; i < 50; i++) {
-          const cur = db.prepare("SELECT end_reason FROM sessions WHERE id = ?").get(chain[chain.length - 1]) as any;
+          const cur = reasonStmt.get(chain[chain.length - 1]) as any;
           if (cur?.end_reason !== "compression") break;
-          const next = db.prepare("SELECT id FROM sessions WHERE parent_session_id = ? ORDER BY started_at LIMIT 1").get(chain[chain.length - 1]) as any;
+          const next = nextStmt.get(chain[chain.length - 1]) as any;
           if (!next?.id) break;
           chain.push(next.id);
         }
-        const out: HistoryEntry[] = [];
-        for (const id of chain) {
-          const msgs = db
-            .prepare("SELECT role, content, tool_name FROM messages WHERE session_id = ? AND COALESCE(active, 1) = 1 ORDER BY id")
-            .all(id) as any[];
-          for (const m of msgs) {
-            const text = textOf(m.content);
-            if (m.role === "user" && text) out.push({ kind: "user", text });
-            else if (m.role === "assistant" && text) out.push({ kind: "assistant", text });
-            else if (m.role === "tool") out.push({ kind: "tool", name: m.tool_name || "tool", summary: text.split(/\r?\n/)[0].slice(0, 160), ok: true });
+        const toEntry = (m: any): HistoryEntry | undefined => {
+          const text = textOf(m.content);
+          if (m.role === "user" && text) return { kind: "user", text };
+          if (m.role === "assistant" && text) return { kind: "assistant", text };
+          if (m.role === "tool") return { kind: "tool", name: m.tool_name || "tool", summary: text.split(/\r?\n/)[0].slice(0, 160), ok: true };
+          return undefined;
+        };
+        if (limit <= 0) {
+          const out: HistoryEntry[] = [];
+          const msgStmt = db.prepare("SELECT role, content, tool_name FROM messages WHERE session_id = ? AND COALESCE(active, 1) = 1 ORDER BY id");
+          for (const id of chain) {
+            for (const m of msgStmt.iterate(id) as Iterable<any>) {
+              const e = toEntry(m);
+              if (e) out.push(e);
+            }
+          }
+          return out;
+        }
+        // Stream backwards from the newest continuation session so large transcripts stop after `limit` entries.
+        const revOut: HistoryEntry[] = [];
+        const msgDescStmt = db.prepare("SELECT role, content, tool_name FROM messages WHERE session_id = ? AND COALESCE(active, 1) = 1 ORDER BY id DESC");
+        for (let c = chain.length - 1; c >= 0 && revOut.length < limit; c--) {
+          for (const m of msgDescStmt.iterate(chain[c]) as Iterable<any>) {
+            const e = toEntry(m);
+            if (!e) continue;
+            revOut.push(e);
+            if (revOut.length >= limit) break;
           }
         }
-        return out.slice(-limit);
+        return revOut.reverse();
       } finally {
         db.close();
       }
@@ -181,11 +205,11 @@ export function hermesCatalog(
   };
 }
 
-function chainLast(r: Row, rows: Row[]): number {
+function chainLast(r: Row, byParent: Map<string, Row>): number {
   let last = toMs(r.last_activity_at ?? r.started_at);
   let cur: Row | undefined = r;
   for (let i = 0; cur && cur.end_reason === "compression" && i < 50; i++) {
-    cur = rows.find((x) => x.parent_session_id === cur!.id);
+    cur = byParent.get(cur.id);
     if (cur) last = Math.max(last, toMs(cur.last_activity_at ?? cur.started_at));
   }
   return last;

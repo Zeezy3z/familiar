@@ -51,35 +51,40 @@ export type DecodeResult =
 
 type Rgb = [number, number, number];
 
-const px = (img: Rgba, x: number, y: number): Rgb => {
-  const xi = Math.min(img.width - 1, Math.max(0, Math.floor(x)));
-  const yi = Math.min(img.height - 1, Math.max(0, Math.floor(y)));
-  const o = (yi * img.width + xi) * 4;
-  return [img.data[o], img.data[o + 1], img.data[o + 2]];
-};
-
 /** Mean colour of a cell: the pixels whose centres lie at least `lock.edge` px inside it, or the
  * centre pixel when the cell is too small for that. Averaging keeps capture noise from flipping
  * the closely spaced low levels. */
-function cell(img: Rgba, lock: StripLock, col: number, row: number): Rgb {
+function cellInto(img: Rgba, lock: StripLock, col: number, row: number, out: Float32Array | number[], off: number): void {
   const cx = lock.x + (col + 0.5) * lock.pitch;
   const cy = lock.y + (row + 0.5) * lock.pitch;
   const a = lock.pitch / 2 - (lock.edge ?? EDGE);
-  if (a < 0.5) return px(img, cx, cy);
-  const x0 = Math.max(0, Math.ceil(cx - a - 0.5)), x1 = Math.min(img.width - 1, Math.floor(cx + a - 0.5));
-  const y0 = Math.max(0, Math.ceil(cy - a - 0.5)), y1 = Math.min(img.height - 1, Math.floor(cy + a - 0.5));
-  if (x1 < x0 || y1 < y0) return px(img, cx, cy);
-  const d = img.data;
-  let r = 0, g = 0, b = 0;
-  for (let y = y0; y <= y1; y++)
-    for (let x = x0; x <= x1; x++) {
-      const o = (y * img.width + x) * 4;
-      r += d[o];
-      g += d[o + 1];
-      b += d[o + 2];
+  const w = img.width, h = img.height, d = img.data;
+  if (a >= 0.5) {
+    const x0 = Math.max(0, Math.ceil(cx - a - 0.5)), x1 = Math.min(w - 1, Math.floor(cx + a - 0.5));
+    const y0 = Math.max(0, Math.ceil(cy - a - 0.5)), y1 = Math.min(h - 1, Math.floor(cy + a - 0.5));
+    if (x1 >= x0 && y1 >= y0) {
+      let r = 0, g = 0, b = 0;
+      for (let y = y0; y <= y1; y++) {
+        let o = (y * w + x0) * 4;
+        for (let x = x0; x <= x1; x++, o += 4) {
+          r += d[o];
+          g += d[o + 1];
+          b += d[o + 2];
+        }
+      }
+      const n = (x1 - x0 + 1) * (y1 - y0 + 1);
+      out[off] = r / n;
+      out[off + 1] = g / n;
+      out[off + 2] = b / n;
+      return;
     }
-  const n = (x1 - x0 + 1) * (y1 - y0 + 1);
-  return [r / n, g / n, b / n];
+  }
+  const xi = Math.min(w - 1, Math.max(0, Math.floor(cx)));
+  const yi = Math.min(h - 1, Math.max(0, Math.floor(cy)));
+  const o = (yi * w + xi) * 4;
+  out[off] = d[o];
+  out[off + 1] = d[o + 1];
+  out[off + 2] = d[o + 2];
 }
 
 // The finder judges colours against references measured in the finder itself, not fixed
@@ -101,36 +106,76 @@ const MIN_STEP = 3;
 const GREY_TOLERANCE = 0.25;
 
 type FinderCheck = { at: "ok" | "ramp"; levels: number[][] } | { at: "none" };
+const NONE_CHECK: FinderCheck = { at: "none" };
+const probeF: Rgb[] = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
+const probeBlack: Rgb = [0, 0, 0];
+const probeCellsBuf = new Float32Array(24); // 4 finder cells + 4 ramp cells
+
+function pxInto(img: Rgba, x: number, y: number, out: Rgb): void {
+  const xi = Math.min(img.width - 1, Math.max(0, Math.floor(x)));
+  const yi = Math.min(img.height - 1, Math.max(0, Math.floor(y)));
+  const o = (yi * img.width + xi) * 4, d = img.data;
+  out[0] = d[o];
+  out[1] = d[o + 1];
+  out[2] = d[o + 2];
+}
 
 /** Is the finder at this lock? "ok": colours and grey ramp verify; "ramp": the finder is there but
  * two ramp steps read the same (clipped or collapsed); "none": not the strip. `levels` are the
  * measured ramp levels per channel (calibration). */
 function checkFinder(img: Rgba, lock: StripLock): FinderCheck {
   // Cheap rejects on cell-centre pixels first: the sweep tries thousands of geometries.
-  if (!hue(img, lock, 1, 1, 0, 1, 2) || !hue(img, lock, 6, 1, 0, 2, 0) || !hue(img, lock, 7, 0, 2, 1, 2)) return { at: "none" };
-  const centre = (i: number) => px(img, lock.x + (i + 0.5) * lock.pitch, lock.y + 0.5 * lock.pitch);
-  if (!finderColours(FINDER_AT.map(centre), centre(2))) return { at: "none" };
-  const f = FINDER_AT.map((i) => cell(img, lock, i, 0));
-  const ramp = [2, 3, 4, 5].map((i) => cell(img, lock, i, 0));
-  const ref = finderColours(f, ramp[0]);
-  if (!ref) return { at: "none" };
-  const levels: number[][] = [0, 1, 2].map((ch) => ramp.map((c) => c[ch]));
+  const w = img.width, h = img.height, d = img.data;
+  const yi = Math.min(h - 1, Math.max(0, Math.floor(lock.y + 0.5 * lock.pitch)));
+  const rowBase = yi * w;
+  const x1 = Math.min(w - 1, Math.max(0, Math.floor(lock.x + 1.5 * lock.pitch)));
+  const o1 = (rowBase + x1) * 4;
+  if (d[o1 + 1] - d[o1] <= 20 || d[o1 + 1] - d[o1 + 2] <= 20) return NONE_CHECK;
+  const x6 = Math.min(w - 1, Math.max(0, Math.floor(lock.x + 6.5 * lock.pitch)));
+  const o6 = (rowBase + x6) * 4;
+  if (d[o6 + 1] - d[o6] <= 20 || d[o6 + 2] - d[o6] <= 20) return NONE_CHECK;
+  const x7 = Math.min(w - 1, Math.max(0, Math.floor(lock.x + 7.5 * lock.pitch)));
+  const o7 = (rowBase + x7) * 4;
+  if (d[o7] - d[o7 + 2] <= 20 || d[o7 + 1] - d[o7 + 2] <= 20) return NONE_CHECK;
+
+  const cy = lock.y + 0.5 * lock.pitch;
+  pxInto(img, lock.x + 0.5 * lock.pitch, cy, probeF[0]);
+  const o1c = o1;
+  probeF[1][0] = d[o1c]; probeF[1][1] = d[o1c + 1]; probeF[1][2] = d[o1c + 2];
+  probeF[2][0] = d[o6]; probeF[2][1] = d[o6 + 1]; probeF[2][2] = d[o6 + 2];
+  probeF[3][0] = d[o7]; probeF[3][1] = d[o7 + 1]; probeF[3][2] = d[o7 + 2];
+  pxInto(img, lock.x + 2.5 * lock.pitch, cy, probeBlack);
+  if (!finderColours(probeF, probeBlack)) return NONE_CHECK;
+
+  for (let k = 0; k < 4; k++) cellInto(img, lock, FINDER_AT[k], 0, probeCellsBuf, k * 3);
+  for (let k = 0; k < 4; k++) cellInto(img, lock, 2 + k, 0, probeCellsBuf, (4 + k) * 3);
+  for (let k = 0; k < 4; k++) {
+    probeF[k][0] = probeCellsBuf[k * 3];
+    probeF[k][1] = probeCellsBuf[k * 3 + 1];
+    probeF[k][2] = probeCellsBuf[k * 3 + 2];
+  }
+  probeBlack[0] = probeCellsBuf[12];
+  probeBlack[1] = probeCellsBuf[13];
+  probeBlack[2] = probeCellsBuf[14];
+  const ref = finderColours(probeF, probeBlack);
+  if (!ref) return NONE_CHECK;
+  const levels: number[][] = [
+    [probeCellsBuf[12], probeCellsBuf[15], probeCellsBuf[18], probeCellsBuf[21]],
+    [probeCellsBuf[13], probeCellsBuf[16], probeCellsBuf[19], probeCellsBuf[22]],
+    [probeCellsBuf[14], probeCellsBuf[17], probeCellsBuf[20], probeCellsBuf[23]],
+  ];
   // The ramp cells are grey: same normalized level on every channel.
   for (let i = 1; i < 4; i++) {
-    const t = [0, 1, 2].map((ch) => (levels[ch][i] - ref.off[ch]) / ref.span[ch]);
-    if (Math.max(...t) - Math.min(...t) > GREY_TOLERANCE) return { at: "none" };
+    const t0 = (levels[0][i] - ref.off[0]) / ref.span[0];
+    const t1 = (levels[1][i] - ref.off[1]) / ref.span[1];
+    const t2 = (levels[2][i] - ref.off[2]) / ref.span[2];
+    if (Math.max(t0, t1, t2) - Math.min(t0, t1, t2) > GREY_TOLERANCE) return NONE_CHECK;
   }
-  for (const l of levels) for (let i = 1; i < 4; i++) if (l[i] - l[i - 1] < MIN_STEP) return { at: "ramp", levels };
+  for (let ch = 0; ch < 3; ch++) {
+    const l = levels[ch];
+    if (l[1] - l[0] < MIN_STEP || l[2] - l[1] < MIN_STEP || l[3] - l[2] < MIN_STEP) return { at: "ramp", levels };
+  }
   return { at: "ok", levels };
-}
-
-/** Necessary for finder cell `i`: at its centre, channel `hi` clearly above `lo` and `hi2` above
- * `lo2` (green: G over R and B; cyan: G and B over R; yellow: R and G over B). */
-function hue(img: Rgba, lock: StripLock, i: number, hi: number, lo: number, hi2: number, lo2: number): boolean {
-  const xi = Math.min(img.width - 1, Math.max(0, Math.floor(lock.x + (i + 0.5) * lock.pitch)));
-  const yi = Math.min(img.height - 1, Math.max(0, Math.floor(lock.y + 0.5 * lock.pitch)));
-  const o = (yi * img.width + xi) * 4, d = img.data;
-  return d[o + hi] - d[o + lo] > 20 && d[o + hi2] - d[o + lo2] > 20;
 }
 
 /** The four finder colours and the black ramp cell against their own per-channel references. */
@@ -238,18 +283,51 @@ export function findStrip(img: Rgba, region?: Box): StripLock | null {
   return null;
 }
 
+const SWEEP_DX = [0, 0.5, 1, -0.5, -1, 1.5, 2];
+const SWEEP_DY = [0, 1, -1, 2];
+const sweepLock: StripLock = { x: 0, y: 0, pitch: 0 };
+
 function sweep(img: Rgba, x: number, y: number, run: number): StripLock | null {
+  // Exact conservative bounding-box prefilter for finder cells 6 (cyan) and 7 (yellow): any valid
+  // `(pitch, dx, dy)` samples both cell centres on the same clamped row `yi` within `[cyMin..cyMax]`,
+  // so if no row in `[cyMin..cyMax]` has both a cyan pixel in `[cx6Min..cx6Max]` and a yellow pixel
+  // in `[cx7Min..cx7Max]`, `checkFinder` cannot possibly pass.
+  const pMin = Math.max(2.5, run - 1.5);
+  const pMax = Math.min(16, run + 2.5);
+  const w = img.width, h = img.height, d = img.data;
+  const cyMin = Math.max(0, Math.floor(y - 1 + 0.5 * pMin));
+  const cyMax = Math.min(h - 1, Math.floor(y + 2 + 0.5 * pMax));
+  const cx6Min = Math.max(0, Math.floor(x - 1 + 6.5 * pMin));
+  const cx6Max = Math.min(w - 1, Math.floor(x + 2 + 6.5 * pMax));
+  const cx7Min = Math.max(0, Math.floor(x - 1 + 7.5 * pMin));
+  const cx7Max = Math.min(w - 1, Math.floor(x + 2 + 7.5 * pMax));
+  let possible = false;
+  for (let cy = cyMin; cy <= cyMax && !possible; cy++) {
+    const row = cy * w;
+    let hasCyan = false;
+    for (let cx = cx6Min, o = (row + cx6Min) * 4; cx <= cx6Max; cx++, o += 4) {
+      if (d[o + 1] - d[o] > 20 && d[o + 2] - d[o] > 20) { hasCyan = true; break; }
+    }
+    if (!hasCyan) continue;
+    for (let cx = cx7Min, o = (row + cx7Min) * 4; cx <= cx7Max; cx++, o += 4) {
+      if (d[o] - d[o + 2] > 20 && d[o + 1] - d[o + 2] > 20) { possible = true; break; }
+    }
+  }
+  if (!possible) return null;
+
   // The candidate pixel may be a blended edge, so the true origin lies within ~2px of it, and
   // cell 0 is about as wide as the magenta run (blur shortens or lengthens it by a pixel or two).
   let ramp: StripLock | null = null;
   for (const pitch of PITCHES) {
-    if (pitch < run - 1.5 || pitch > run + 2.5) continue;
-    for (const dx of [0, 0.5, 1, -0.5, -1, 1.5, 2]) {
-      for (const dy of [0, 1, -1, 2]) {
-        const lock = { x: x + dx, y: y + dy, pitch };
-        const c = checkFinder(img, lock);
-        if (c.at === "ok") return lock;
-        if (c.at === "ramp") ramp ??= lock;
+    if (pitch < pMin || pitch > pMax) continue;
+    sweepLock.pitch = pitch;
+    for (const dx of SWEEP_DX) {
+      sweepLock.x = x + dx;
+      for (const dy of SWEEP_DY) {
+        sweepLock.y = y + dy;
+        const c = checkFinder(img, sweepLock);
+        if (c.at === "ok") return { x: sweepLock.x, y: sweepLock.y, pitch };
+        if (c.at === "ramp") ramp ??= { x: sweepLock.x, y: sweepLock.y, pitch };
       }
     }
   }
@@ -291,7 +369,7 @@ function readCells(img: Rgba, lock: StripLock, cols: number, rows: number, count
     const i = s + FINDER_CELLS;
     const r = Math.floor(i / cols);
     if (r >= rows) break;
-    out.set(cell(img, lock, i % cols, r), s * 3);
+    cellInto(img, lock, i % cols, r, out, s * 3);
   }
   return out;
 }

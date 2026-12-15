@@ -247,6 +247,8 @@ export const ROWS_PER_ZONE = 5;
 // hit-tested by position and a right-click archives; what needs you is a glyph on the zone and the row.
 // Inside a zone the newest is on top: your quests by when they started (a reply never moves a row), then
 // desktop threads by their last activity. Each row says how long ago it last moved.
+const zoneCollator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+
 function questList(hub: Hub, noDesktop = false): { title: string; rows: Row[] } {
   const v = hub.view;
   type Item = { kind: "thread"; t: Thread; at: number; since: number } | { kind: "ext"; id: string; x: ExternalThread; at: number; since: number };
@@ -267,7 +269,7 @@ function questList(hub: Hub, noDesktop = false): { title: string; rows: Row[] } 
   if (!v.show.length || v.show.includes(hub.cfg().chatAgent)) zoneOf(CHATS_KEY, "Chats");
   const rows: Row[] = [];
   const byName = ([ka, a]: [string, { name: string }], [kb, b]: [string, { name: string }]) =>
-    Number(kb === CHATS_KEY) - Number(ka === CHATS_KEY) || a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }) || ka.localeCompare(kb);
+    Number(kb === CHATS_KEY) - Number(ka === CHATS_KEY) || zoneCollator.compare(a.name, b.name) || ka.localeCompare(kb);
   for (const [key, z] of [...zones.entries()].sort(byName)) {
     const collapsed = v.collapsed.has(key);
     const status = (i: Item): ThreadStatus | undefined => (i.kind === "thread" ? i.t.status : i.x.running ? "running" : undefined);
@@ -310,8 +312,25 @@ function questList(hub: Hub, noDesktop = false): { title: string; rows: Row[] } 
       );
     }
     // Rows with the same title tell apart by age; when the age reads the same too, by the time itself.
-    const twins = zoneRows.filter((r) => zoneRows.some((o) => o !== r && o.text === r.text && o.sub === r.sub));
-    for (const r of twins) r.sub = stamp(r.at);
+    const seenTwins = new Map<string, Map<string, (typeof zoneRows)[number] | null>>();
+    for (const r of zoneRows) {
+      let bySub = seenTwins.get(r.text);
+      if (!bySub) {
+        bySub = new Map();
+        seenTwins.set(r.text, bySub);
+      }
+      const subKey = r.sub ?? "";
+      const prev = bySub.get(subKey);
+      if (prev === undefined) {
+        bySub.set(subKey, r);
+      } else {
+        if (prev) {
+          prev.sub = stamp(prev.at);
+          bySub.set(subKey, null);
+        }
+        r.sub = stamp(r.at);
+      }
+    }
     for (const { at: _at, pin, ...r } of zoneRows) rows.push(pin ? { ...r, sub: `★ ${r.sub}` } : r);
     if (hidden) rows.push({ kind: "hint", key: `more:${key}`, text: `+${hidden} more`, act: { type: "zoneMore", key } });
     if (key === CHATS_KEY && !items.length) rows.push({ kind: "hint", key: "chat-hint", text: "Ask anything: + Chat or /fam ask", act: { type: "newIn", key } });
@@ -567,7 +586,7 @@ function trackerLines(hub: Hub): TrackerLine[] {
     .sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt)
     .slice(0, 8)
     .map((t) => {
-      const lastTool = [...t.entries].reverse().find((e) => e.kind === "tool");
+      const lastTool = t.entries.findLast((e) => e.kind === "tool");
       const doing = t.todos.find((x) => x.status === "in_progress");
       const done = t.todos.filter((x) => x.status === "completed").length;
       let activity =
@@ -597,7 +616,7 @@ function rank(t: Thread) {
 }
 
 function lastLine(t: Thread) {
-  const a = [...t.entries].reverse().find((e) => e.kind === "assistant");
+  const a = t.entries.findLast((e) => e.kind === "assistant");
   return a ? a.text.replace(/[#*_`>]/g, "").replace(/\s+/g, " ").trim().slice(0, 60) : "";
 }
 

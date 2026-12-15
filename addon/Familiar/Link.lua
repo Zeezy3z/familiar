@@ -27,10 +27,21 @@ Link.FINDER = {
 Link.LEVELS = { [0] = 0, 28 / 255, 56 / 255, 84 / 255 }
 local LEVEL = Link.LEVELS
 
+local FINDER_R, FINDER_G, FINDER_B = {}, {}, {}
+for i = 1, 8 do
+  local f = Link.FINDER[i]
+  FINDER_R[i], FINDER_G[i], FINDER_B[i] = f[1] / 255, f[2] / 255, f[3] / 255
+end
+local SYM_R, SYM_G, SYM_B = {}, {}, {}
+for sym = 0, 63 do
+  SYM_R[sym] = LEVEL[floor(sym / 16) % 4]
+  SYM_G[sym] = LEVEL[floor(sym / 4) % 4]
+  SYM_B[sym] = LEVEL[sym % 4]
+end
+
 -- RGB (0..1) of finder cell i (1..8): detection cells are full colour, ramp cells (3..6) are LEVELS.
 function Link.FinderColor(i)
-  local f = Link.FINDER[i]
-  return f[1] / 255, f[2] / 255, f[3] / 255
+  return FINDER_R[i], FINDER_G[i], FINDER_B[i]
 end
 
 -- CRC-16/CCITT-FALSE ---------------------------------------------------------------------------
@@ -105,7 +116,7 @@ function Link.encodeFrame(cols, rows, seq, flags, msgId, chunkIdx, chunkCount, p
 end
 
 function Link.symbolColor(sym)
-  return LEVEL[floor(sym / 16) % 4], LEVEL[floor(sym / 4) % 4], LEVEL[sym % 4]
+  return SYM_R[sym], SYM_G[sym], SYM_B[sym]
 end
 
 -- Outbox / scheduler ---------------------------------------------------------------------------
@@ -122,11 +133,39 @@ Link.inset = 0 -- physical pixels between the strip and its screen corner
 Link.minFrames = 2
 Link.idleCols = 32 -- idle beacon is a single thin row
 
-local queue = {} -- pending frames: { cols, rows, flags, msgId, idx, count, payload, key, urgent }
+-- Two O(1) FIFO ring/index queues (urgent ahead of background traffic) plus key index for coalescing.
+local function newQueue() return { items = {}, head = 1, tail = 0, live = 0 } end
+local urgentQ = newQueue()
+local bgQ = newQueue()
+local keyFrames = {}
 local msgId = random(0, 65535)
 local seq = random(0, 65535)
 local current, shownAt, shownFrames = nil, 0, 0
 local lastIdleBump = 0
+
+local function qPush(q, f)
+  local t = q.tail + 1
+  q.tail = t
+  q.items[t] = f
+  q.live = q.live + 1
+  f._q = q
+end
+
+local function qPop(q)
+  local items = q.items
+  while q.head <= q.tail do
+    local f = items[q.head]
+    items[q.head] = nil
+    q.head = q.head + 1
+    if not f.dead then
+      q.live = q.live - 1
+      f._popped = true
+      return f
+    end
+  end
+  q.head, q.tail = 1, 0
+  return nil
+end
 
 function Link.Enqueue(payload, opts)
   opts = opts or {}
@@ -134,37 +173,45 @@ function Link.Enqueue(payload, opts)
   local cap = Link.payloadCapacity(cols, rows)
   if #payload > Link.maxPayload() then return false end
   local count = max(1, floor((#payload + cap - 1) / cap))
+  local key = opts.key
   -- Coalesce: a keyed message (e.g. "layout") replaces queued frames with that key, except the
   -- rest of a message whose first chunks are already on screen (cutting it would lose it).
-  if opts.key then
-    local inFlight = current and not current.idle and current.key == opts.key and current.msgId or nil
-    for i = #queue, 1, -1 do
-      if queue[i].key == opts.key and queue[i].msgId ~= inFlight then table.remove(queue, i) end
+  local kf
+  if key then
+    kf = keyFrames[key]
+    if kf then
+      local inFlight = current and not current.idle and current.key == key and current.msgId or nil
+      local n = #kf
+      for i = n, 1, -1 do
+        local f = kf[i]
+        if f._popped then
+          kf[i] = kf[n]; kf[n] = nil; n = n - 1
+        elseif f.msgId ~= inFlight then
+          if not f.dead then
+            f.dead = true
+            f._q.live = f._q.live - 1
+          end
+          kf[i] = kf[n]; kf[n] = nil; n = n - 1
+        end
+      end
+    else
+      kf = {}
+      keyFrames[key] = kf
     end
   end
   msgId = (msgId + 1) % 65536
   -- Urgent messages (moves, clicks, wheel, keys, layout) go ahead of background traffic (the quest
   -- log, hello), keeping their own order. The companion reassembles chunks per message id, so a
   -- background message may be interleaved.
-  local at
-  if opts.urgent then
-    at = #queue + 1
-    for i = 1, #queue do
-      if not queue[i].urgent then at = i break end
-    end
-  end
+  local q = opts.urgent and urgentQ or bgQ
   local function push(flags)
     for i = 0, count - 1 do
       local f = {
         cols = cols, rows = rows, flags = flags, msgId = msgId, idx = i, count = count,
-        payload = sub(payload, i * cap + 1, (i + 1) * cap), key = opts.key, urgent = opts.urgent,
+        payload = sub(payload, i * cap + 1, (i + 1) * cap), key = key, urgent = opts.urgent,
       }
-      if at then
-        table.insert(queue, at, f)
-        at = at + 1
-      else
-        queue[#queue + 1] = f
-      end
+      qPush(q, f)
+      if kf then kf[#kf + 1] = f end
     end
   end
   push(0)
@@ -172,13 +219,13 @@ function Link.Enqueue(payload, opts)
   return true
 end
 
-function Link.QueueDepth() return #queue end
+function Link.QueueDepth() return urgentQ.live + bgQ.live end
 
 -- Returns the cells to show now, or nil if the current frame should stay.
 function Link.Step(now)
   shownFrames = shownFrames + 1
   if current and (now - shownAt < Link.hold or shownFrames < Link.minFrames) then return nil end
-  local nextF = table.remove(queue, 1)
+  local nextF = qPop(urgentQ) or qPop(bgQ)
   if nextF then
     seq = (seq + 1) % 65536
     current = nextF
@@ -198,7 +245,59 @@ function Link.Step(now)
 end
 
 -- Rendering ------------------------------------------------------------------------------------
-local strip, cellTex = nil, {}
+local strip, cellTex, painted = nil, {}, {}
+local lastPaintCols, lastPaintRows = 0, 0
+
+local function paint(cells, cols, rows)
+  local n = cols * rows
+  local maxCols = Link.cols
+  if cols == lastPaintCols and rows == lastPaintRows then
+    for r = 0, rows - 1 do
+      local srcBase = r * cols
+      local dstBase = r * maxCols
+      for c = 0, cols - 1 do
+        local slot = dstBase + c + 1
+        local sym = cells[srcBase + c + 1]
+        if painted[slot] ~= sym then
+          local tex = cellTex[slot]
+          if not painted[slot] then tex:Show() end
+          if sym < 0 then
+            tex:SetColorTexture(FINDER_R[-sym], FINDER_G[-sym], FINDER_B[-sym], 1)
+          else
+            tex:SetColorTexture(SYM_R[sym], SYM_G[sym], SYM_B[sym])
+          end
+          painted[slot] = sym
+        end
+      end
+    end
+    return n
+  end
+  for r = 0, Link.rows - 1 do
+    local srcBase = r * cols
+    local dstBase = r * maxCols
+    for c = 0, maxCols - 1 do
+      local slot = dstBase + c + 1
+      if c < cols and r < rows then
+        local sym = cells[srcBase + c + 1]
+        if painted[slot] ~= sym then
+          local tex = cellTex[slot]
+          if not painted[slot] then tex:Show() end
+          if sym < 0 then
+            tex:SetColorTexture(FINDER_R[-sym], FINDER_G[-sym], FINDER_B[-sym], 1)
+          else
+            tex:SetColorTexture(SYM_R[sym], SYM_G[sym], SYM_B[sym])
+          end
+          painted[slot] = sym
+        end
+      elseif painted[slot] ~= false then
+        cellTex[slot]:Hide()
+        painted[slot] = false
+      end
+    end
+  end
+  lastPaintCols, lastPaintRows = cols, rows
+  return n
+end
 
 -- 1 strip unit == 1 physical pixel: ignore UIParent's scale and use 768/physicalHeight.
 local function pixelScale()
@@ -225,28 +324,6 @@ function Link.ApplyGeometry()
   end
 end
 
-local function paint(cells, cols, rows)
-  local n = cols * rows
-  for r = 0, Link.rows - 1 do
-    for c = 0, Link.cols - 1 do
-      local tex = cellTex[r * Link.cols + c + 1]
-      if c < cols and r < rows then
-        local sym = cells[r * cols + c + 1]
-        if sym < 0 then
-          local r, g, b = Link.FinderColor(-sym)
-          tex:SetColorTexture(r, g, b, 1)
-        else
-          tex:SetColorTexture(Link.symbolColor(sym))
-        end
-        tex:Show()
-      else
-        tex:Hide()
-      end
-    end
-  end
-  return n
-end
-
 function Link.Init()
   -- Parented to WorldFrame (anchored to UIParent's corner) so it keeps running when the UI is
   -- hidden with Alt+Z; the addon then reports ui=false and the companion hides the Glass at once.
@@ -255,6 +332,8 @@ function Link.Init()
   strip:SetFrameLevel(9000)
   strip:SetClampedToScreen(true)
   strip:EnableMouse(false)
+  painted = {}
+  lastPaintCols, lastPaintRows = 0, 0
   for i = 1, Link.cols * Link.rows do
     local tex = strip:CreateTexture(nil, "OVERLAY", nil, 7)
     if tex.SetSnapToPixelGrid then
@@ -262,6 +341,7 @@ function Link.Init()
       tex:SetTexelSnappingBias(0)
     end
     cellTex[i] = tex
+    painted[i] = nil
   end
   Link.ApplyGeometry()
   strip:RegisterEvent("DISPLAY_SIZE_CHANGED")

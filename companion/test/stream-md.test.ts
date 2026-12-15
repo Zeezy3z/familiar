@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ByteLruCache } from "../src/overlay/md-cache";
 import { splitStreamingMarkdown } from "../src/overlay/stream-md";
 
 describe("splitStreamingMarkdown", () => {
@@ -81,5 +82,27 @@ describe("splitStreamingMarkdown", () => {
     expect(end.stable).toContain("export function add");
     expect(end.stable).toContain("Second paragraph");
     expect(end.tail).toBe("Third paragraph still typing");
+  });
+});
+
+describe("ByteLruCache", () => {
+  it("enforces entry count, byte budget, item limit, and LRU recency order", () => {
+    const cache = new ByteLruCache(20, 3, 15);
+    cache.set("k1", "aaaa"); // 6 bytes
+    cache.set("k2", "bbbb"); // 12 bytes
+    expect(cache.get("k1")).toBe("aaaa"); // k2 is now LRU
+    cache.set("k3", "cccc"); // 18 bytes, 3 entries
+    expect(cache.size).toBe(3);
+    expect(cache.totalBytes).toBe(18);
+    // Adding k4 (6 bytes -> 24 > 20) evicts k2 first
+    cache.set("k4", "dddd");
+    expect(cache.get("k2")).toBeUndefined();
+    expect(cache.get("k1")).toBe("aaaa");
+    expect(cache.get("k3")).toBe("cccc");
+    expect(cache.get("k4")).toBe("dddd");
+    // Oversized item is skipped without clearing existing entries
+    cache.set("big", "x".repeat(20));
+    expect(cache.get("big")).toBeUndefined();
+    expect(cache.get("k4")).toBe("dddd");
   });
 });

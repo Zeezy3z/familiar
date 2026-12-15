@@ -142,4 +142,18 @@ describe("approval words", () => {
     expect(said.text.indexOf("Approve** key")).toBeGreaterThan(-1);
     expect(said.text.indexOf("Approve** key")).toBeLessThan(said.text.indexOf("clicking"));
   });
+
+  it("disambiguates three or more same-title same-age rows while keeping unique rows in relative age format", async () => {
+    await quest("alpha", "Triple", 3 * 24 * 60);
+    await quest("alpha", "Triple", 3 * 24 * 60 + 2);
+    await quest("alpha", "Triple", 3 * 24 * 60 + 4);
+    await quest("alpha", "Unique", 120);
+    const list = zoneRows("alpha").filter((r) => r.kind === "thread");
+    const triples = list.filter((r) => r.text === "Triple").map((r) => r.sub!);
+    const unique = list.find((r) => r.text === "Unique")!;
+    expect(triples).toHaveLength(3);
+    expect(triples.every((s) => /^\d+ \w{3} \d\d:\d\d$/.test(s))).toBe(true);
+    expect(new Set(triples).size).toBe(3);
+    expect(unique.sub).toBe("2h ago");
+  });
 });

@@ -25,12 +25,60 @@ function loadAddonFile(path)
 end
 `;
 
+type CachedChunk = { mtimeMs?: number; source: string; bytecode: Uint8Array; nameBytes: Uint8Array };
+const chunkCache = new Map<string, CachedChunk>();
+const preludeKey = "__prelude__";
+const preludeNameBytes = to_luastring("=prelude");
+
+function loadSourceOrCached(L: any, key: string, source: string, nameBytes: Uint8Array, mtimeMs?: number) {
+  const hit = chunkCache.get(key);
+  if (hit && hit.source === source && (mtimeMs === undefined || hit.mtimeMs === mtimeMs)) {
+    if (lauxlib.luaL_loadbuffer(L, hit.bytecode, hit.bytecode.length, hit.nameBytes) !== lua.LUA_OK) {
+      const err = lua.lua_tojsstring(L, -1);
+      lua.lua_pop(L, 1);
+      throw new Error("Lua error: " + err);
+    }
+    return;
+  }
+  const srcBytes = to_luastring(source);
+  if (lauxlib.luaL_loadbuffer(L, srcBytes, srcBytes.length, nameBytes) !== lua.LUA_OK) {
+    const err = lua.lua_tojsstring(L, -1);
+    lua.lua_pop(L, 1);
+    throw new Error("Lua error: " + err);
+  }
+  // Cache compiled Lua 5.3 bytecode via string.dump so subsequent LuaVMs skip lexing/parsing.
+  lua.lua_getglobal(L, to_luastring("string"));
+  lua.lua_getfield(L, -1, to_luastring("dump"));
+  lua.lua_pushvalue(L, -3);
+  if (lua.lua_pcall(L, 1, 1, 0) === lua.LUA_OK) {
+    const raw = lua.lua_tolstring(L, -1);
+    if (raw) chunkCache.set(key, { mtimeMs, source, bytecode: Uint8Array.from(raw), nameBytes });
+  }
+  lua.lua_pop(L, 2); // pop dumped string + `string` table, leaving compiled chunk on top
+}
+
+function readCachedFile(filePath: string): { source: string; mtimeMs: number; nameBytes: Uint8Array } {
+  const mtimeMs = fs.statSync(filePath).mtimeMs;
+  const hit = chunkCache.get(filePath);
+  if (hit && hit.mtimeMs === mtimeMs) return { source: hit.source, mtimeMs, nameBytes: hit.nameBytes };
+  const source = fs.readFileSync(filePath, "utf8");
+  return { source, mtimeMs, nameBytes: to_luastring("@" + filePath) };
+}
+
 export class LuaVM {
   L: any;
   constructor() {
     this.L = lauxlib.luaL_newstate();
     lualib.luaL_openlibs(this.L);
-    this.run(PRELUDE);
+    const L = this.L;
+    const top = lua.lua_gettop(L);
+    loadSourceOrCached(L, preludeKey, PRELUDE, preludeNameBytes);
+    if (lua.lua_pcall(L, 0, 0, 0) !== lua.LUA_OK) {
+      const err = lua.lua_tojsstring(L, -1);
+      lua.lua_settop(L, top);
+      throw new Error("Lua error: " + err);
+    }
+    lua.lua_settop(L, top);
   }
   run(code: string): string {
     const L = this.L;
@@ -44,11 +92,40 @@ export class LuaVM {
     lua.lua_settop(L, top);
     return out;
   }
+  runFile(filePath: string): string {
+    const p = path.resolve(filePath).replace(/\\/g, "/");
+    if (!fs.existsSync(p)) throw new Error("missing " + p);
+    const L = this.L;
+    const top = lua.lua_gettop(L);
+    const { source, mtimeMs, nameBytes } = readCachedFile(p);
+    loadSourceOrCached(L, p, source, nameBytes, mtimeMs);
+    if (lua.lua_pcall(L, 0, 1, 0) !== lua.LUA_OK) {
+      const err = lua.lua_tojsstring(L, -1);
+      lua.lua_settop(L, top);
+      throw new Error("Lua error: " + err);
+    }
+    const out = lua.lua_isnil(L, -1) ? "" : lua.lua_tojsstring(L, -1);
+    lua.lua_settop(L, top);
+    return out;
+  }
   loadAddon(...files: string[]) {
+    const L = this.L;
+    const top = lua.lua_gettop(L);
+    const addonName = to_luastring("Familiar");
+    const nsGlobal = to_luastring("NS");
     for (const f of files) {
       const p = path.join(ADDON_DIR, f).replace(/\\/g, "/");
       if (!fs.existsSync(p)) throw new Error("missing " + p);
-      this.run(`loadAddonFile(${JSON.stringify(p)})`);
+      const { source, mtimeMs, nameBytes } = readCachedFile(p);
+      loadSourceOrCached(L, p, source, nameBytes, mtimeMs);
+      lua.lua_pushstring(L, addonName);
+      lua.lua_getglobal(L, nsGlobal);
+      if (lua.lua_pcall(L, 2, 0, 0) !== lua.LUA_OK) {
+        const err = lua.lua_tojsstring(L, -1);
+        lua.lua_settop(L, top);
+        throw new Error("Lua error: " + err);
+      }
     }
+    lua.lua_settop(L, top);
   }
 }

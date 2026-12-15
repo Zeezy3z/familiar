@@ -7,6 +7,7 @@ import { Marked } from "marked";
 import type { DetailModel, EntryView, RenderModel, Row, TrackerLine } from "../hub/viewmodel";
 import { threadState } from "./thread-state";
 import { approvalPreview } from "./approval-preview";
+import { ByteLruCache } from "./md-cache";
 import { splitStreamingMarkdown } from "./stream-md";
 import type { GlassBridge } from "../main/preload-overlay";
 import { CUES, type Cue, DEFAULT_CUE_VOLUME, playCue } from "../shared/cues";
@@ -38,6 +39,8 @@ interface Layout {
 
 const marked = new Marked({ gfm: true, breaks: true });
 let highlightCode = true; // md() turns it off for an active streaming tail; finalized blocks highlight once
+const codeHighlightCache = new ByteLruCache(512_000, 256, 64_000);
+const mdHtmlCache = new ByteLruCache(2_000_000, 256, 200_000);
 // Agent output may contain raw HTML: a class survives only where the renderer itself puts one (the
 // code renderer below: "code" on <pre>, then highlight.js's "hljs…" spans), so a reply can't borrow
 // Glass classes (positioned panes, glows, buttons) to spoof UI.
@@ -58,11 +61,20 @@ marked.use({
       try {
         // Highlight only closed/finalized blocks and completed replies; active streaming tails stay plain
         // so 150 ms deltas never re-run hljs / highlightAuto on incomplete fences.
-        html = !highlightCode
-          ? esc(text)
-          : l && hljs.getLanguage(l)
-            ? hljs.highlight(text, { language: l }).value
-            : hljs.highlightAuto(text).value;
+        if (!highlightCode) {
+          html = esc(text);
+        } else {
+          const cacheKey = `${l}\0${text}`;
+          const cached = codeHighlightCache.get(cacheKey);
+          if (cached !== undefined) {
+            html = cached;
+          } else {
+            html = l && hljs.getLanguage(l)
+              ? hljs.highlight(text, { language: l }).value
+              : hljs.highlightAuto(text).value;
+            codeHighlightCache.set(cacheKey, html);
+          }
+        }
       } catch {
         html = esc(text);
       }
@@ -1158,11 +1170,17 @@ function diffHtml(text: string): string {
 }
 
 function md(text: string, streaming = false): string {
+  if (!streaming) {
+    const cached = mdHtmlCache.get(text);
+    if (cached !== undefined) return cached;
+  }
   highlightCode = !streaming;
   try {
     // Text only: an agent's reply never paints pictures, plays media, or draws anything that covers or
     // passes for the Glass's own controls (forms, dialogs, popovers, positioned or hidden content).
-    return DOMPurify.sanitize(marked.parse(text, { async: false }) as string, { ALLOW_DATA_ATTR: false, FORBID_ATTR: NO_ATTR, FORBID_TAGS: NO_TAGS });
+    const html = DOMPurify.sanitize(marked.parse(text, { async: false }) as string, { ALLOW_DATA_ATTR: false, FORBID_ATTR: NO_ATTR, FORBID_TAGS: NO_TAGS });
+    if (!streaming) mdHtmlCache.set(text, html);
+    return html;
   } catch {
     return esc(text);
   } finally {

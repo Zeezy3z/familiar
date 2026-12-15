@@ -15,21 +15,21 @@ import {
   HistoryEntry,
   Mode,
   StartOptions,
+  StderrFilter,
   ThreadInfo,
   TodoItem,
   approvalText,
   truncatePreview,
 } from "./types";
 import { resolveCommand } from "./which";
-import { StderrFilter } from "./acp";
 import { killProcessTree, type ProcessSupervisor } from "../main/job-object";
 
 /** The codex.exe to run, first found of: the `codexExe` override; `codex` on PATH — a winget/scoop
  * .exe as is, npm's codex.cmd shim resolved to the real binary in its package (spawn can't run a
  * .cmd without a shell); the newest one bundled with the desktop app. */
-export function findCodexExe(override?: string): string | undefined {
+export function findCodexExe(override?: string, resolve: (cmd: string) => string | null = resolveCommand): string | undefined {
   if (override && isFile(override)) return override;
-  const cli = resolveCommand("codex");
+  const cli = resolve("codex");
   if (cli && /\.exe$/i.test(cli)) return cli;
   if (cli && /\.(cmd|bat)$/i.test(cli)) {
     const real = npmCodexExe(path.dirname(cli));

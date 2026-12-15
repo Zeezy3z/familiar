@@ -110,7 +110,7 @@ let claude: FakeBackend, codex: FakeBackend, hub: InstanceType<typeof Hub>;
 // The temp dir lives under AppData\Local\Temp, which the default exclusion list hides; drop that one
 // entry. private-vault stands in for a folder the user added to `exclude` in config.json.
 const cfg = { ...DEFAULT_CONFIG, projectRoots: [projRoot], exclude: [...DEFAULT_CONFIG.exclude.filter((e) => !e.includes("temp")), "\\private-vault"] };
-const tick = () => new Promise((r) => setTimeout(r, 0));
+const tick = () => new Promise((r) => setImmediate(r));
 function deferred() {
   let resolve!: () => void;
   let reject!: (e: Error) => void;
@@ -3030,5 +3030,70 @@ describe("release download before Claude is downloaded", () => {
     } finally {
       p.restore();
     }
+  });
+});
+
+describe("performance & boundary regressions (projects + hub)", () => {
+  it("dedupes project names incrementally, skips eager chat mkdir on isChatPath misses, and re-checks .nofamiliar dynamically", async () => {
+    const { isChatPath, OPT_OUT_FILE, ProjectRegistry, zoneRefusal } = await import("../src/hub/projects");
+    const sandbox = fs.realpathSync.native(fs.mkdtempSync(path.join(tmp, "proj-perf-")));
+    const rootA = path.join(sandbox, "rootA");
+    const rootB = path.join(sandbox, "rootB");
+    const dupeA = path.join(rootA, "same");
+    const dupeB = path.join(rootB, "same");
+    const uniq = path.join(rootA, "solo");
+    fs.mkdirSync(dupeA, { recursive: true });
+    fs.mkdirSync(dupeB, { recursive: true });
+    fs.mkdirSync(uniq, { recursive: true });
+
+    const freshAppData = path.join(sandbox, "appdata");
+    const prevAppData = process.env.APPDATA;
+    process.env.APPDATA = freshAppData;
+    try {
+      expect(isChatPath(uniq)).toBe(false);
+      expect(fs.existsSync(path.join(freshAppData, "Familiar", "chat"))).toBe(false);
+
+      const localCfg = { ...cfg, projectRoots: [rootA, rootB], projects: [] as string[] };
+      const reg = new ProjectRegistry(() => localCfg);
+      reg.scanRoots();
+      const byPathA = reg.byPath(dupeA)!;
+      const byPathB = reg.byPath(dupeB)!;
+      expect(byPathA.name).toBe("same (rootA)");
+      expect(byPathB.name).toBe("same (rootB)");
+      expect(reg.byPath(uniq)!.name).toBe("solo");
+
+      // Dynamic .nofamiliar creation/deletion must never stay stale across independent calls.
+      const marker = path.join(uniq, OPT_OUT_FILE);
+      expect(zoneRefusal(uniq, localCfg)).toBeUndefined();
+      fs.writeFileSync(marker, "");
+      expect(zoneRefusal(uniq, localCfg)).toContain(OPT_OUT_FILE);
+      fs.unlinkSync(marker);
+      expect(zoneRefusal(uniq, localCfg)).toBeUndefined();
+    } finally {
+      process.env.APPDATA = prevAppData;
+    }
+  });
+
+  it("handles inKnownFolder boundary checks and tail-first entry updates across long histories", async () => {
+    const extraDir = fs.realpathSync.native(fs.mkdtempSync(path.join(tmp, "extra-proj-")));
+    const outsideDir = fs.realpathSync.native(fs.mkdtempSync(path.join(tmp, "outside-proj-")));
+    fs.mkdirSync(path.join(extraDir, "sub"), { recursive: true });
+    hub.projects.add(extraDir);
+    await hub.quick("claude", `@alpha init`);
+    const id = hub.view.selected!;
+    const t = hub.threads.get(id)!;
+    for (let i = 0; i < 300; i++) t.entries.push({ id: `u:${i}`, kind: "assistant", text: `line ${i}`, at: i });
+    claude.emit({ type: "delta", threadId: id, itemId: "tail1", channel: "text", text: "hi" });
+    claude.emit({ type: "delta", threadId: id, itemId: "tail1", channel: "text", text: "!" });
+    claude.emit({ type: "tool", threadId: id, toolId: "toolTail", phase: "started", name: "Bash", summary: "echo 1" });
+    claude.emit({ type: "tool", threadId: id, toolId: "toolTail", phase: "completed", name: "Bash", summary: "echo 1", ok: true, output: "1" });
+    claude.emit({ type: "approval", threadId: id, requestId: "reqTail", kind: "command", title: "Run?", detail: "ls", canAlways: false });
+    claude.emit({ type: "approvalResolved", threadId: id, requestId: "reqTail" });
+
+    expect(t.entries.find((e) => e.id === "a:tail1")?.text).toBe("hi!");
+    expect(t.entries.find((e) => e.id === "t:toolTail")).toMatchObject({ status: "ok", output: "1" });
+    expect(t.entries.find((e) => e.id === "p:reqTail")?.approval).toBe("expired");
+    expect((hub as any).inKnownFolder(path.join(extraDir, "sub", "new-child"))).toBe(true);
+    expect((hub as any).inKnownFolder(outsideDir)).toBe(false);
   });
 });

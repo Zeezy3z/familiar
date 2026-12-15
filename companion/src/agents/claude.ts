@@ -6,7 +6,6 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { killProcessTree, type ProcessSupervisor } from "../main/job-object";
-import { StderrFilter } from "./acp";
 import { claudeExecutable, claudeNotDownloaded, claudeSdkSpecifier } from "./claude-download";
 import { readDesktopSessions, readLiveSessions } from "./claude-desktop";
 import {
@@ -20,6 +19,7 @@ import {
   HistoryEntry,
   Mode,
   StartOptions,
+  StderrFilter,
   approvalDetail,
   approvalText,
   editPreview,

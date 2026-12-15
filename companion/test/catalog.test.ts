@@ -149,6 +149,8 @@ describe("Hermes session store (state.db, read-only)", async () => {
       { kind: "tool", name: "web_search", summary: "searched wowhead", ok: true },
       { kind: "assistant", text: "Ravenholdt." },
     ]);
+    expect(await cat.readHistory!("tg1", 2)).toEqual(h.slice(-2));
+    expect(await cat.readHistory!("tg1", 4)).toEqual(h.slice(-4));
   });
 });
 

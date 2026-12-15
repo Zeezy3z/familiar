@@ -1,5 +1,5 @@
 // Build the real identity entry, then run only that entry under Node. No Electron or agents.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { build } from "esbuild";
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
@@ -199,24 +199,43 @@ describe("fetch-claude.cjs, the release download's first-run Claude download", (
   const MAC = "@anthropic-ai/claude-agent-sdk-darwin-arm64";
   const url = (name) => `https://registry.npmjs.org/${name}/-/${name.split("/")[1]}-0.9.9.tgz`;
   const tar = process.platform === "win32" ? join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
-  function companion({ resolved = {} } = {}) {
-    const dir = mkdtempSync(join(tmpdir(), "familiar-fetch-"));
-    fixtures.push(dir);
+  let sampleCache;
+  function sampleTarballs() {
+    if (sampleCache) return sampleCache;
+    const packRoot = mkdtempSync(join(tmpdir(), "familiar-tar-cache-"));
+    fixtures.push({ removeNow: () => rmSync(packRoot, { recursive: true, force: true }), root: packRoot });
+    // Actually keep cleanup in afterAll so the cached tarballs persist across the describe block.
+    fixtures.pop();
     const files = {
       [SDK]: { "package.json": JSON.stringify({ name: SDK, version: "0.9.9" }), "manifest.json": JSON.stringify({ version: "9.1.999" }), "sdk.mjs": "export const query = () => {};" },
       [BIN]: { "package.json": JSON.stringify({ name: BIN, version: "0.9.9" }), "claude.exe": "stand-in for the Claude Code binary" },
       [MAC]: { "package.json": JSON.stringify({ name: MAC, version: "0.9.9" }), claude: "another platform's binary" },
     };
     const bytes = {};
-    const packages = {};
+    const hashes = {};
     for (const [name, content] of Object.entries(files)) {
-      const pack = join(dir, "pack", name.split("/")[1]);
+      const pack = join(packRoot, "pack", name.split("/")[1]);
       mkdirSync(join(pack, "package"), { recursive: true });
       for (const [f, text] of Object.entries(content)) writeFileSync(join(pack, "package", f), text);
       const tgz = join(pack, "p.tgz");
       execFileSync(tar, ["-c", "-z", "-f", tgz, "-C", pack, "package"]);
       bytes[name] = readFileSync(tgz);
-      packages[`node_modules/${name}`] = { version: "0.9.9", resolved: resolved[name] ?? url(name), integrity: "sha512-" + createHash("sha512").update(bytes[name]).digest("base64"),
+      hashes[name] = "sha512-" + createHash("sha512").update(bytes[name]).digest("base64");
+    }
+    sampleCache = { packRoot, bytes, hashes };
+    return sampleCache;
+  }
+  afterAll(() => {
+    if (sampleCache) rmSync(sampleCache.packRoot, { recursive: true, force: true });
+  });
+
+  function companion({ resolved = {} } = {}) {
+    const dir = mkdtempSync(join(tmpdir(), "familiar-fetch-"));
+    fixtures.push(dir);
+    const { bytes, hashes } = sampleTarballs();
+    const packages = {};
+    for (const name of [SDK, BIN, MAC]) {
+      packages[`node_modules/${name}`] = { version: "0.9.9", resolved: resolved[name] ?? url(name), integrity: hashes[name],
         ...(name === BIN ? { os: ["win32"], cpu: ["x64"], optional: true } : name === MAC ? { os: ["darwin"], cpu: ["arm64"], optional: true } : {}) };
     }
     const root = join(dir, "companion");
@@ -332,15 +351,25 @@ describe("fetch-claude.cjs, the release download's first-run Claude download", (
   });
 });
 
+let sharedBuildOut;
+function getBuiltDist() {
+  if (sharedBuildOut) return sharedBuildOut;
+  const out = mkdtempSync(join(tmpdir(), "familiar-dist-"));
+  const companionDir = fileURLToPath(new URL("..", import.meta.url));
+  execFileSync(process.execPath, [join(companionDir, "scripts/build.mjs"), out], { cwd: companionDir, stdio: "ignore" });
+  sharedBuildOut = { out, companionDir };
+  return sharedBuildOut;
+}
+afterAll(() => {
+  if (sharedBuildOut) rmSync(sharedBuildOut.out, { recursive: true, force: true });
+});
+
 // The pins the installed app downloads by (it has no package-lock.json): written by the real build
 // script, into a temp folder rather than dist/.
 describe("dist/claude-pins.json", () => {
   it("the build writes the lockfile's win32-x64 Claude packages, which pinsFrom reads back", () => {
     const { pinned, pinsFrom } = createRequire(import.meta.url)("../fetch-claude.cjs");
-    const out = mkdtempSync(join(tmpdir(), "familiar-dist-"));
-    fixtures.push(out);
-    const companionDir = fileURLToPath(new URL("..", import.meta.url));
-    execFileSync(process.execPath, [join(companionDir, "scripts/build.mjs"), out], { cwd: companionDir, stdio: "ignore" });
+    const { out, companionDir } = getBuiltDist();
     const written = JSON.parse(readFileSync(join(out, "claude-pins.json"), "utf8"));
     const expected = pinned(companionDir, "win32", "x64").map(({ dir: _, ...pin }) => pin);
     expect(written).toEqual(expected);
@@ -398,10 +427,7 @@ describe("dist/assets", () => {
     "tray.png": 16, "tray@2x.png": 32 };
   const JPEGS = { "workshop-1600.jpg": [1600, 400] };
   it("the build ships the seven painted PNGs and the workshop header JPEG beside the tray icon, each the size named, and no other image, under 1 MB", () => {
-    const out = mkdtempSync(join(tmpdir(), "familiar-assets-"));
-    fixtures.push(out);
-    const companionDir = fileURLToPath(new URL("..", import.meta.url));
-    execFileSync(process.execPath, [join(companionDir, "scripts/build.mjs"), out], { cwd: companionDir, stdio: "ignore" });
+    const { out } = getBuiltDist();
     const assets = join(out, "assets");
     const images = readdirSync(assets).filter((f) => /\.(png|jpe?g|gif|webp|svg|tga)$/i.test(f)).sort(); // nothing but these (header-banner.png never ships)
     expect(images).toEqual([...Object.keys(PNGS), ...Object.keys(JPEGS)].sort());
