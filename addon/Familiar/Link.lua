@@ -133,38 +133,68 @@ Link.inset = 0 -- physical pixels between the strip and its screen corner
 Link.minFrames = 2
 Link.idleCols = 32 -- idle beacon is a single thin row
 
--- Two O(1) FIFO ring/index queues (urgent ahead of background traffic) plus key index for coalescing.
-local function newQueue() return { items = {}, head = 1, tail = 0, live = 0 } end
+-- Two O(1) doubly-linked message-descriptor FIFOs (urgent ahead of background traffic) plus an
+-- unstarted-only key index for coalescing. Payloads are sliced lazily on Step() with zero tombstones.
+local function newQueue() return { head = nil, tail = nil, frames = 0 } end
 local urgentQ = newQueue()
 local bgQ = newQueue()
-local keyFrames = {}
+local unstartedByKey = {}
 local msgId = random(0, 65535)
 local seq = random(0, 65535)
-local current, shownAt, shownFrames = nil, 0, 0
+local currentKind, shownAt, shownFrames = nil, 0, 0
 local lastIdleBump = 0
 
-local function qPush(q, f)
-  local t = q.tail + 1
-  q.tail = t
-  q.items[t] = f
-  q.live = q.live + 1
-  f._q = q
+local function qPush(q, desc)
+  local tail = q.tail
+  desc.prev = tail
+  desc.next = nil
+  if tail then
+    tail.next = desc
+  else
+    q.head = desc
+  end
+  q.tail = desc
+  q.frames = q.frames + desc.remaining
 end
 
-local function qPop(q)
-  local items = q.items
-  while q.head <= q.tail do
-    local f = items[q.head]
-    items[q.head] = nil
-    q.head = q.head + 1
-    if not f.dead then
-      q.live = q.live - 1
-      f._popped = true
-      return f
+local function qUnlink(q, desc)
+  local prev, nxt = desc.prev, desc.next
+  if prev then prev.next = nxt else q.head = nxt end
+  if nxt then nxt.prev = prev else q.tail = prev end
+  desc.prev = nil
+  desc.next = nil
+  q.frames = q.frames - desc.remaining
+end
+
+local function qPopFrame(q)
+  local desc = q.head
+  if not desc then return nil end
+  if not desc.started then
+    desc.started = true
+    if desc.key and unstartedByKey[desc.key] == desc then
+      unstartedByKey[desc.key] = nil
     end
   end
-  q.head, q.tail = 1, 0
-  return nil
+  local idx = desc.nextIdx
+  local flags = desc.pass == 0 and 0 or Link.FLAG_REPEAT
+  local chunk = sub(desc.payload, idx * desc.cap + 1, (idx + 1) * desc.cap)
+  local cols, rows, id, count = desc.cols, desc.rows, desc.msgId, desc.count
+  desc.nextIdx = idx + 1
+  desc.remaining = desc.remaining - 1
+  q.frames = q.frames - 1
+  if desc.nextIdx >= count then
+    if desc.reliable and desc.pass == 0 then
+      desc.pass = 1
+      desc.nextIdx = 0
+    else
+      local nxt = desc.next
+      q.head = nxt
+      if nxt then nxt.prev = nil else q.tail = nil end
+      desc.prev = nil
+      desc.next = nil
+    end
+  end
+  return cols, rows, flags, id, idx, count, chunk
 end
 
 function Link.Enqueue(payload, opts)
@@ -174,29 +204,14 @@ function Link.Enqueue(payload, opts)
   if #payload > Link.maxPayload() then return false end
   local count = max(1, floor((#payload + cap - 1) / cap))
   local key = opts.key
-  -- Coalesce: a keyed message (e.g. "layout") replaces queued frames with that key, except the
-  -- rest of a message whose first chunks are already on screen (cutting it would lose it).
-  local kf
+  -- Coalesce: a keyed message replaces only an unstarted queued descriptor with that key.
+  -- Once a message's first chunk starts, it leaves unstartedByKey so urgent preemption can never
+  -- cause a later same-key message to truncate its remaining chunks.
   if key then
-    kf = keyFrames[key]
-    if kf then
-      local inFlight = current and not current.idle and current.key == key and current.msgId or nil
-      local n = #kf
-      for i = n, 1, -1 do
-        local f = kf[i]
-        if f._popped then
-          kf[i] = kf[n]; kf[n] = nil; n = n - 1
-        elseif f.msgId ~= inFlight then
-          if not f.dead then
-            f.dead = true
-            f._q.live = f._q.live - 1
-          end
-          kf[i] = kf[n]; kf[n] = nil; n = n - 1
-        end
-      end
-    else
-      kf = {}
-      keyFrames[key] = kf
+    local old = unstartedByKey[key]
+    if old then
+      qUnlink(old.q, old)
+      unstartedByKey[key] = nil
     end
   end
   msgId = (msgId + 1) % 65536
@@ -204,40 +219,50 @@ function Link.Enqueue(payload, opts)
   -- log, hello), keeping their own order. The companion reassembles chunks per message id, so a
   -- background message may be interleaved.
   local q = opts.urgent and urgentQ or bgQ
-  local function push(flags)
-    for i = 0, count - 1 do
-      local f = {
-        cols = cols, rows = rows, flags = flags, msgId = msgId, idx = i, count = count,
-        payload = sub(payload, i * cap + 1, (i + 1) * cap), key = key, urgent = opts.urgent,
-      }
-      qPush(q, f)
-      if kf then kf[#kf + 1] = f end
-    end
-  end
-  push(0)
-  if opts.reliable then push(Link.FLAG_REPEAT) end
+  local reliable = opts.reliable and true or false
+  local desc = {
+    q = q,
+    cols = cols,
+    rows = rows,
+    cap = cap,
+    msgId = msgId,
+    count = count,
+    payload = payload,
+    key = key,
+    reliable = reliable,
+    pass = 0,
+    nextIdx = 0,
+    remaining = reliable and (count * 2) or count,
+    started = false,
+    prev = nil,
+    next = nil,
+  }
+  qPush(q, desc)
+  if key then unstartedByKey[key] = desc end
   return true
 end
 
-function Link.QueueDepth() return urgentQ.live + bgQ.live end
+function Link.QueueDepth() return urgentQ.frames + bgQ.frames end
 
 -- Returns the cells to show now, or nil if the current frame should stay.
 function Link.Step(now)
   shownFrames = shownFrames + 1
-  if current and (now - shownAt < Link.hold or shownFrames < Link.minFrames) then return nil end
-  local nextF = qPop(urgentQ) or qPop(bgQ)
-  if nextF then
+  if currentKind and (now - shownAt < Link.hold or shownFrames < Link.minFrames) then return nil end
+  local cols, rows, flags, id, idx, count, chunk = qPopFrame(urgentQ)
+  if not cols then
+    cols, rows, flags, id, idx, count, chunk = qPopFrame(bgQ)
+  end
+  if cols then
     seq = (seq + 1) % 65536
-    current = nextF
+    currentKind = "frame"
     shownAt, shownFrames = now, 0
-    return Link.encodeFrame(nextF.cols, nextF.rows, seq, nextF.flags, nextF.msgId, nextF.idx, nextF.count, nextF.payload),
-      nextF.cols, nextF.rows
+    return Link.encodeFrame(cols, rows, seq, flags, id, idx, count, chunk), cols, rows
   end
   -- Idle beacon: a thin row whose seq ticks once a second (heartbeat).
-  if not current or not current.idle or now - lastIdleBump >= 1 then
+  if currentKind ~= "idle" or now - lastIdleBump >= 1 then
     lastIdleBump = now
     seq = (seq + 1) % 65536
-    current = { idle = true }
+    currentKind = "idle"
     shownAt, shownFrames = now, 0
     return Link.encodeFrame(Link.idleCols, 1, seq, Link.FLAG_IDLE, 0, 0, 1, ""), Link.idleCols, 1
   end

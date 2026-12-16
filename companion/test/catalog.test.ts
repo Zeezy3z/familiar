@@ -3,7 +3,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { defaultRoots, readBusySessions, readDesktopSessions } from "../src/agents/claude-desktop";
+import {
+  defaultRoots,
+  defaultRootsAsync,
+  readBusySessions,
+  readDesktopSessions,
+  readDesktopSessionsAsync,
+  readLiveSessionsAsync,
+} from "../src/agents/claude-desktop";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "familiar-catalog-"));
 
@@ -85,6 +92,51 @@ describe("Claude desktop catalog", () => {
     w("4", { pid: 4000000, sessionId: "closed", status: "idle" });
     const m = readLiveSessions(dir);
     expect(Object.fromEntries(m)).toEqual({ tab: { busy: false }, working: { busy: true } });
+  });
+
+  it("async readers match sync semantics across MSIX roots, duplicate roots, disappearing files, and never read .key files (F5)", async () => {
+    const home = path.join(tmp, "home-async");
+    const env = { APPDATA: path.join(home, "Roaming"), LOCALAPPDATA: path.join(home, "Local") };
+    const classic = path.join(env.APPDATA, "Claude", "claude-code-sessions");
+    const store = path.join(env.LOCALAPPDATA, "Packages", "Claude_abc123", "LocalCache", "Roaming", "Claude", "claude-code-sessions");
+    const write = (root: string, name: string, o: object) => {
+      const org = path.join(root, "acct", "org");
+      fs.mkdirSync(org, { recursive: true });
+      fs.writeFileSync(path.join(org, name), JSON.stringify(o));
+      return path.join(org, name);
+    };
+    const f1 = write(classic, "local_old.json", { sessionId: "local_old", cliSessionId: "cli-dup", title: "old", lastActivityAt: 10, permissionMode: "plan" });
+    write(store, "local_new.json", { sessionId: "local_new", cliSessionId: "cli-dup", title: "new", lastActivityAt: 20, permissionMode: "auto" });
+    const vanishing = write(classic, "local_gone.json", { sessionId: "local_gone", cliSessionId: "cli-gone", title: "temp" });
+
+    const roots = await defaultRootsAsync(env, home);
+    expect(roots).toEqual([classic, store]);
+    // Duplicate roots passed in still resolve deterministically with newest-record precedence.
+    const m1 = await readDesktopSessionsAsync([...roots, store]);
+    expect(m1.get("cli-dup")).toMatchObject({ title: "new", mode: "ask" });
+    expect(m1.get("cli-gone")?.title).toBe("temp");
+
+    // Vanished file is dropped on the next async scan without throwing.
+    fs.unlinkSync(vanishing);
+    const m2 = await readDesktopSessionsAsync(roots);
+    expect(m2.has("cli-gone")).toBe(false);
+    // mtime update invalidates cache in async path too.
+    fs.writeFileSync(f1, JSON.stringify({ sessionId: "local_old", cliSessionId: "cli-dup", title: "updated", lastActivityAt: 99, permissionMode: "plan" }));
+    const future = new Date(Date.now() + 8000);
+    fs.utimesSync(f1, future, future);
+    const m3 = await readDesktopSessionsAsync(roots);
+    expect(m3.get("cli-dup")).toMatchObject({ title: "updated", mode: "plan" });
+
+    // Async live sessions: SDK runs excluded by default, dead pids excluded, .key files ignored.
+    const pids = path.join(tmp, "pids-async");
+    fs.mkdirSync(pids, { recursive: true });
+    fs.writeFileSync(path.join(pids, "10.json"), JSON.stringify({ pid: process.pid, sessionId: "open-tab", status: "idle", entrypoint: "claude-desktop" }));
+    fs.writeFileSync(path.join(pids, "11.json"), JSON.stringify({ pid: process.pid, sessionId: "busy-cli", status: "busy", entrypoint: "cli" }));
+    fs.writeFileSync(path.join(pids, "12.json"), JSON.stringify({ pid: process.pid, sessionId: "own-sdk", status: "busy", entrypoint: "sdk-ts" }));
+    fs.writeFileSync(path.join(pids, "13.json"), JSON.stringify({ pid: 4000000, sessionId: "dead-cli", status: "busy" }));
+    fs.writeFileSync(path.join(pids, "10.secret.key"), "DO NOT READ");
+    const live = await readLiveSessionsAsync(pids);
+    expect(Object.fromEntries(live)).toEqual({ "open-tab": { busy: false }, "busy-cli": { busy: true } });
   });
 
   it("forks only when the thread is working or open elsewhere (else by recency, if unknown)", async () => {

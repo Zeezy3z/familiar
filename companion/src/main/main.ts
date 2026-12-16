@@ -19,7 +19,7 @@ import { resolveCommand } from "../agents/which";
 import { claudeDownloadError, claudeHome, claudeRoute, claudeStatus, companionDir, downloadClaude, type ClaudeFetch } from "../agents/claude-download";
 import { appDataDir, DEFAULT_CONFIG, loadConfig, saveConfig } from "../hub/config";
 import { Hub, privacyOf, soundMessage, type Toast } from "../hub/hub";
-import { buildModel } from "../hub/viewmodel";
+import { buildModel, type ModelSummaryCache } from "../hub/viewmodel";
 import { activity } from "../hub/activity";
 import { isIssueUrl, suggestionUrl, type SuggestVersions } from "../hub/suggest";
 import {
@@ -43,7 +43,7 @@ import {
   windowsAbove,
 } from "./win32";
 import { RefusalLog, screenCaptureTrusted, stripScreenBox, type Verdict } from "./capture-gate";
-import { actKey, ApprovalGate, bindingToVk, corroborateClick, KEY_HELD, KEY_WINDOW_MS, NO_PROOF, PressLog, Proof, proofCovers, Rect as ClientRect, sampleIntervalMs, TRUSTED } from "./physical";
+import { actKey, ApprovalGate, bindingToVk, corroborateClick, KEY_HELD, KEY_WINDOW_MS, NO_PROOF, PressLog, Proof, proofCovers, Rect as ClientRect, type Release, sampleIntervalMs, sanitizedClickForGlass, TRUSTED } from "./physical";
 import { clientInFrame, Drag, dragLayout, dragZone, LogMemo, logLayout, physicalOrigin, rememberLog } from "./geometry";
 import { findWowInstall, installAddon, interfaceCheck, SnapshotWriter, tocInterfaces, uninstallAddon, WowInstall } from "./wow";
 import { RUNNING_BUILD } from "./build";
@@ -53,6 +53,7 @@ import { linkDoctor } from "./doctor";
 import { trayNoticeFor } from "./notices";
 import { paintBadge, trayBadgeFor, type TrayBadge } from "./tray-badge";
 import { checkUpdate, isReleasesUrl, type CheckUpdate } from "./update";
+import { extractVolatileMetrics, structuralStatusSignature } from "./status-split";
 import { ProcessJobObject } from "./job-object";
 
 /** package.json's version, stamped in by scripts/build.mjs; Electron's own reading of it otherwise. */
@@ -308,6 +309,7 @@ function createOverlay() {
     // A Glass loaded while the game is behind another window still learns the dev-input flag.
     overlay?.webContents.send("vis", { visible: overlayShown, devInput: devEnabled() });
     gate.report([], Date.now()); // a fresh page has painted nothing yet
+    gate.invalidateClicks();
     sendApprove(true);
     pushAll();
   });
@@ -343,8 +345,8 @@ function createControl() {
   // Minimizing the panel tucks it into the tray like closing it does; the tray reopens it.
   control.on("minimize", () => control?.hide());
   // Hidden, it got no status pushes (sendStatus): one now brings it up to date.
-  control.on("show", () => { lastStatusSent = ""; sendStatus(); });
-  control.on("restore", () => { lastStatusSent = ""; sendStatus(); });
+  control.on("show", () => { lastStatusSent = ""; lastMetricsSent = ""; sendStatus(); });
+  control.on("restore", () => { lastStatusSent = ""; lastMetricsSent = ""; sendStatus(); });
 }
 
 /** The familiar's face with the state badge (tray-badge.ts) painted onto each representation: 16 px
@@ -598,6 +600,7 @@ async function startCapture() {
   const inFrame = clientInFrame(client, frameRect);
   const cfgMsg = {
     sourceId: src.id,
+    mode: "window" as const,
     w: frameRect.width,
     h: frameRect.height,
     fps: openFps(),
@@ -649,7 +652,7 @@ async function startScreenCapture() {
   const w = Math.round(disp.size.width * disp.scaleFactor);
   const h = Math.round(disp.size.height * disp.scaleFactor);
   const inFrame = clientInFrame(client, displayOrigin(disp));
-  const cfgMsg = { sourceId: src.id, w, h, fps: openFps(), clientX: inFrame.x, clientY: inFrame.y, clientW: inFrame.width, clientH: inFrame.height };
+  const cfgMsg = { sourceId: src.id, mode: "screen" as const, w, h, fps: openFps(), clientX: inFrame.x, clientY: inFrame.y, clientW: inFrame.width, clientH: inFrame.height };
   log(`[capture] start screen ${src.id} ${w}x${h} client@${cfgMsg.clientX},${cfgMsg.clientY} ${cfgMsg.fps} fps`);
   sendStart(cfgMsg);
 }
@@ -726,16 +729,30 @@ function onAddonMessages(msgs: any[]) {
         endDrag("dragstop");
         break;
       case "click": {
-        // Hit-test where the mouse really was. This only places the click on the Glass: what the
-        // resulting action may grant is decided by the gate, against the Glass's own buttons.
+        // Hit-test where the mouse really was. Placement consumes the physical release once and
+        // reserves an opaque single-use correlation handle ONLY for eligible left releases on a
+        // clickable painted button; addon-supplied correlation fields are stripped.
         const rect = (["list", "detail", "tracker", "status"].includes(m.r) ? layout?.[m.r] : undefined) as ClientRect | undefined;
-        const proof = corroborateClick(presses, rect, typeof m.x === "number" && typeof m.y === "number" ? { x: m.x, y: m.y } : undefined, Date.now(), toClient);
-        if (proof.ok) {
-          m.x = proof.x;
-          m.y = proof.y;
-        }
-        log(`[addon] click ${m.r} ${m.x},${m.y} ${m.b} ${proof.ok ? "placed by the mouse" : "as reported: " + proof.why}`);
-        overlay?.webContents.send("input", m);
+        const now = Date.now();
+        let matched: { release: Release; id: number } | undefined;
+        const proof = corroborateClick(
+          presses,
+          rect,
+          typeof m.x === "number" && typeof m.y === "number" ? { x: m.x, y: m.y } : undefined,
+          now,
+          toClient,
+          (release, id) => {
+            matched = { release, id };
+          },
+        );
+        const button = m.b === "R" ? "R" : "L";
+        const handle =
+          proof.ok && matched && button === "L"
+            ? gate.reserveClick(presses, matched.release, matched.id, client, now, { allowDecide: cfg.approveByClick === true })
+            : undefined;
+        const clean = sanitizedClickForGlass(m, proof.ok ? { x: proof.x, y: proof.y } : undefined, handle);
+        log(`[addon] click ${clean.r} ${clean.x},${clean.y} ${clean.b} ${proof.ok ? "placed by the mouse" : "as reported: " + proof.why}`);
+        overlay?.webContents.send("input", clean);
         break;
       }
       case "wheel":
@@ -987,29 +1004,38 @@ let modelStale = true;
 let modelSent = false;
 let pushTimer: NodeJS.Timeout | undefined;
 let pushDue = 0;
+let pendingDeltaOnly = false;
+let modelSummaryCache: ModelSummaryCache | undefined;
 function schedulePush(why?: string) {
-  const due = Date.now() + (why === "delta" ? DELTA_PUSH_MS : PUSH_MS);
+  const isDelta = why === "delta";
+  if (!pushTimer) pendingDeltaOnly = isDelta;
+  else if (!isDelta) pendingDeltaOnly = false;
+  if (!isDelta) modelSummaryCache = undefined;
+  const due = Date.now() + (why === "delta" || why === "deltaNew" ? DELTA_PUSH_MS : PUSH_MS);
   if (pushTimer && pushDue <= due) return;
   if (pushTimer) clearTimeout(pushTimer);
   pushDue = due;
   pushTimer = setTimeout(() => {
     pushTimer = undefined;
-    pushAll();
+    const deltaOnly = pendingDeltaOnly;
+    pendingDeltaOnly = false;
+    pushAll(deltaOnly);
   }, due - Date.now());
 }
 
-function currentModel() {
+function currentModel(deltaOnly = false) {
   if (modelStale || !lastModel) {
-    lastModel = buildModel(hub, { linked: linked(), fps: captureStats.fps ?? 0 });
+    if (!deltaOnly) modelSummaryCache = { structuralSeq: -1, anyPending: false, attention: [] };
+    lastModel = buildModel(hub, { linked: linked(), fps: captureStats.fps ?? 0 }, modelSummaryCache);
     modelStale = false;
   }
   return lastModel;
 }
 
 let lastLayoutSent: any = null;
-function sendModel() {
+function sendModel(deltaOnly = false) {
   if (!overlay || !hub) return;
-  overlay.webContents.send("model", currentModel());
+  overlay.webContents.send("model", currentModel(deltaOnly));
   if (layout && layout !== lastLayoutSent) {
     lastLayoutSent = layout;
     overlay.webContents.send("layout", layout);
@@ -1022,11 +1048,11 @@ function sendModel() {
  * own Copy button for exactly this reply (the gate's proof; the Glass paints that button with act
  * { type: "copyReply", thread, label: <entry id> }); the addon's word never writes the clipboard.
  * Quests only: a desktop thread's history entries have no stable ids to bind the proof to. */
-function copyReply(a: { thread?: unknown; entry?: unknown }, now: number, trusted?: Proof) {
+function copyReply(a: { thread?: unknown; entry?: unknown }, now: number, trusted?: Proof, handle?: string) {
   const thread = typeof a.thread === "string" ? a.thread : "";
   const entry = typeof a.entry === "string" ? a.entry : "";
   const key = actKey({ type: "copyReply", thread, label: entry });
-  const proof = trusted ?? (gate.has(key) ? gate.proveClick(presses, key, client, now) : NO_PROOF);
+  const proof = trusted ?? gate.consumeClick(presses, handle, key, client, now, { allowDecide: cfg.approveByClick === true });
   if (!proofCovers(proof, key)) {
     log(`[copy] refused: ${proof.why ?? "no proof for this button"}`);
     return hub.toast("That click could not be matched to your mouse on that button. Move onto it and click again.", "info");
@@ -1101,16 +1127,19 @@ function refreshTray() {
   trayShown = next;
 }
 
-function pushAll() {
+function pushAll(deltaOnly = false) {
   if (!hub) return;
-  settleRequests();
-  refreshTray();
+  if (!deltaOnly) {
+    modelSummaryCache = undefined;
+    settleRequests();
+    refreshTray();
+    sendApprove();
+  }
   modelStale = true;
   modelSent = false;
-  sendApprove();
-  updateVisibility(); // pushes the model if the Glass turns visible
-  if (overlayShown && !modelSent) sendModel();
-  sendStatus();
+  if (!deltaOnly) updateVisibility(); // pushes the model if the Glass turns visible
+  if (overlayShown && !modelSent) sendModel(deltaOnly);
+  if (!deltaOnly) sendStatus();
 }
 
 function uiSettings() {
@@ -1134,7 +1163,18 @@ function addonInterfaces(): number[] {
   return tocCache.list;
 }
 
-function statusSnapshot() {
+/** Cached full pendingRequests snapshot & exact digest keyed on `hub.structuralSeq` so 1-4 Hz
+ * volatile metric ticks never rebuild or re-serialize 200 KB request payloads. */
+let requestsCache: { seq: number; list: ReturnType<Hub["pendingRequests"]>; digest: string } | undefined;
+function cachedRequests() {
+  if (!hub) return { list: [] as ReturnType<Hub["pendingRequests"]>, digest: "[]" };
+  if (requestsCache && requestsCache.seq === hub.structuralSeq) return requestsCache;
+  const list = hub.pendingRequests();
+  requestsCache = { seq: hub.structuralSeq, list, digest: JSON.stringify(list) };
+  return requestsCache;
+}
+
+function statusSnapshot(reqs = cachedRequests().list) {
   return {
     version: VERSION,
     build: RUNNING_BUILD,
@@ -1163,7 +1203,7 @@ function statusSnapshot() {
     launchAtLogin: cfg.launchAtLogin,
     ui: uiSettings(),
     // "Requests waiting": pending approvals in full (decided here via "decide"; cut ones only here).
-    requests: hub ? hub.pendingRequests() : [],
+    requests: reqs,
     claude: claudeStatus(),
     doctor: doctorNow(),
     // Versions: the addon's (hello) against this app's, and the last "Check for updates" answer.
@@ -1259,20 +1299,32 @@ function diagnosticsReport(): string {
 }
 
 /** Status goes to the control panel only while it is on screen (not closed or minimized to the
- * tray); it gets one the moment it shows again (createControl). */
+ * tray); it gets one the moment it shows again (createControl). Structural transitions send full
+ * `status` snapshots; volatile frame/counter/`lastMsgAgo` ticks send tiny allowlisted `metrics`. */
 const panelShown = () => !!control && !control.isDestroyed() && control.isVisible() && !control.isMinimized();
 let statusTimer: NodeJS.Timeout | undefined;
 let lastStatusSent = "";
+let lastMetricsSent = "";
 function sendStatus() {
   if (!panelShown() || statusTimer) return;
   statusTimer = setTimeout(() => {
     statusTimer = undefined;
     if (!panelShown()) return;
-    const snap = statusSnapshot();
-    const sig = JSON.stringify(snap);
-    if (sig === lastStatusSent) return;
-    lastStatusSent = sig;
-    control!.webContents.send("status", snap);
+    const reqs = cachedRequests();
+    const snap = statusSnapshot(reqs.list);
+    const sig = structuralStatusSignature(snap, reqs.digest);
+    const metrics = extractVolatileMetrics(snap);
+    const metricsSig = JSON.stringify(metrics);
+    if (sig !== lastStatusSent) {
+      lastStatusSent = sig;
+      lastMetricsSent = metricsSig;
+      control!.webContents.send("status", snap);
+      return;
+    }
+    if (metricsSig !== lastMetricsSent) {
+      lastMetricsSent = metricsSig;
+      control!.webContents.send("metrics", metrics);
+    }
   }, 250);
 }
 
@@ -1486,16 +1538,22 @@ app.whenReady().then(async () => {
     gate.report(list, Date.now());
     if (!hadApproval && gate.hasApproval) wakeSampleLoop();
   });
-  ipcMain.on("action", (e, a) => {
-    if (!from(e, overlay) || !a || typeof a !== "object") return;
+  ipcMain.on("action", (e, raw) => {
+    if (!from(e, overlay) || !raw || typeof raw !== "object") return;
+    const handle = typeof raw.clickHandle === "string" ? raw.clickHandle : undefined;
+    const { clickHandle: _stripped, ...a } = raw as Record<string, any>;
     log(describeOverlayAction(a));
-    if (a.type === "copyReply") return copyReply(a, Date.now());
-    // An action grants something only with a real release inside the Glass's own button for exactly
-    // this action, on a card that had settled (physical.ts); one release, one action.
+    const now = Date.now();
+    if (a.type === "copyReply") return copyReply(a, now, undefined, handle);
+    // An action grants something only with the single-use correlation handle reserved for this
+    // exact left mouse release on the Glass's own painted button (physical.ts). Always consume
+    // an echoed handle on first attempt and never fall back to searching presses.releases.
     const key = actKey(a);
-    const proof = gate.has(key) ? gate.proveClick(presses, key, client, Date.now()) : NO_PROOF;
+    const proof = handle !== undefined
+      ? gate.consumeClick(presses, handle, key, client, now, { allowDecide: cfg.approveByClick === true })
+      : NO_PROOF;
     try {
-      hub.action(a, proof);
+      hub.action(a as { type: string; [k: string]: any }, proof);
     } catch (e) {
       log("[action] " + e);
     }

@@ -368,7 +368,7 @@ end
 
 -- Send a prompt (escaped as typed in WoW) to the selected quest.
 function UI.SendPrompt(text)
-  return UI.SendTyped({ t = "prompt", text = ns.Unescape(text), ctx = ns.GameContext() }, text)
+  return UI.SendTyped({ t = "prompt", text = ns.Unescape(text), ctx = ns.GameContext(), noCtx = (not ns.db.chatContext) or nil }, text)
 end
 
 -- Ctrl+Up recalls anything sent: composer, /fam <text>, /fam claude|codex <text>.

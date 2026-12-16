@@ -528,6 +528,75 @@ describe("Hub", () => {
     expect(buildModel(hub, { linked: true, fps: 30 }).attention![0].excerpt).toBe("Second request");
   });
 
+  it("retains every pending approval across 150/400/600 entry boundaries, persistence, restart expiration, and Glass pin alignment", async () => {
+    await hub.quick("claude", "@familiar pending retention");
+    const id = hub.view.selected!;
+    const t = hub.threads.get(id)!;
+    const fullText = "echo " + "z".repeat(5000);
+    // Oldest pending (normal), second pending (cut with full text), third pending (incomplete), fourth (question).
+    claude.emit({ type: "approval", threadId: id, requestId: "p1", kind: "tool", title: "Oldest pending", detail: "cmd 1", canAlways: false });
+    claude.emit({ type: "approval", threadId: id, requestId: "p2-cut", kind: "tool", title: "Cut pending", detail: "preview", cut: true, full: fullText, canAlways: true });
+    claude.emit({ type: "approval", threadId: id, requestId: "p3-inc", kind: "tool", title: "Incomplete pending", detail: "partial", cut: true, full: "bounded", incomplete: true, canAlways: false });
+    claude.emit({ type: "approval", threadId: id, requestId: "p4-q", kind: "question", title: "Pick?", detail: "A or B", options: ["A", "B"], canAlways: false } as any);
+
+    // 1. 150-entry boundary: even without catch-up select, Glass projection includes the actual oldest pending request first so its pinned card matches hub.key("approve").
+    for (let i = 0; i < 160; i++) t.entries.push({ id: `n150-${i}`, kind: "notice", text: `progress ${i}`, at: 1000 + i });
+    claude.emit({ type: "approval", threadId: id, requestId: "p5-late", kind: "tool", title: "Late pending", detail: "cmd 5", canAlways: false });
+    const d150 = buildModel(hub, { linked: true, fps: 30 }).detail;
+    expect(d150.kind).toBe("thread");
+    if (d150.kind !== "thread") throw new Error("expected thread");
+    expect(d150.more).toBe(true);
+    const glassPin = d150.entries.find((e) => e.kind === "approval" && e.approval === "pending");
+    expect(glassPin?.requestId).toBe("p1"); // matches oldest pending, NOT p5-late!
+
+    // 2. 400-entry snapshot persistence boundary: all pending approvals + complete full text survive saveNow().
+    for (let i = 0; i < 300; i++) t.entries.push({ id: `n400-${i}`, kind: "notice", text: `more ${i}`, at: 2000 + i });
+    expect(hub.saveNow()).toBe(true);
+    const file = path.join(appData, "Familiar", "threads.json");
+    const savedThread = JSON.parse(fs.readFileSync(file, "utf8")).threads.find((x: any) => x.id === id);
+    const savedPending = savedThread.entries.filter((e: any) => e.kind === "approval" && e.approval === "pending");
+    expect(savedPending.map((e: any) => e.requestId)).toEqual(["p1", "p2-cut", "p3-inc", "p4-q", "p5-late"]);
+    expect(savedPending.find((e: any) => e.requestId === "p2-cut").full).toBe(fullText);
+    expect(new Set(savedThread.entries.map((e: any) => e.id)).size).toBe(savedThread.entries.length); // no duplicates
+
+    // Reloading the saved snapshot keeps every saved approval entry and expires them cleanly on restart.
+    const reloaded = new Hub(() => cfg, { claude, codex }, () => {});
+    (reloaded as any).load();
+    const reloadedApprovals = reloaded.threads.get(id)!.entries.filter((e) => e.kind === "approval");
+    expect(reloadedApprovals.map((e) => [e.requestId, e.approval])).toEqual([
+      ["p1", "expired"], ["p2-cut", "expired"], ["p3-inc", "expired"], ["p4-q", "expired"], ["p5-late", "expired"],
+    ]);
+
+    // 3. 600-entry live trim boundary: non-delta event trims ordinary history while retaining every pending approval in chronological order.
+    for (let i = 0; i < 200; i++) t.entries.push({ id: `n600-${i}`, kind: "notice", text: `tail ${i}`, at: 3000 + i });
+    expect(t.entries.length).toBeGreaterThan(600);
+    claude.emit({ type: "notice", threadId: id, message: "trigger live trim" });
+    const livePending = t.entries.filter((e) => e.kind === "approval" && e.approval === "pending");
+    expect(livePending.map((e) => e.requestId)).toEqual(["p1", "p2-cut", "p3-inc", "p4-q", "p5-late"]);
+    expect(t.entries.length).toBe(405); // 5 older pending + newest 400 tail
+    expect(new Set(t.entries.map((e) => e.id)).size).toBe(t.entries.length);
+
+    // 4. Resolution order: Glass pinned card and keyboard approval always agree through p1 -> p2-cut -> p3-inc -> p4-q -> p5-late.
+    const nextPin = () => {
+      const d = buildModel(hub, { linked: true, fps: 30 }).detail;
+      return d.kind === "thread" ? d.entries.find((e) => e.kind === "approval" && e.approval === "pending")?.requestId : undefined;
+    };
+    expect(nextPin()).toBe("p1");
+    await hub.key("approve", undefined, "full", OK);
+    expect(claude.decisions.at(-1)).toEqual({ requestId: "p1", d: "allow" });
+    expect(nextPin()).toBe("p2-cut");
+    expect(hub.decide(id, "p2-cut", "allow", "panel").ok).toBe(true);
+    expect(nextPin()).toBe("p3-inc");
+    expect(hub.decide(id, "p3-inc", "deny", "panel").ok).toBe(true);
+    expect(nextPin()).toBe("p4-q");
+    hub.action({ type: "answer", thread: id, requestId: "p4-q", label: "A" }, OK);
+    expect(nextPin()).toBe("p5-late");
+    (hub as any).lastDecisionAt = 0;
+    await hub.key("approve", undefined, "full", OK);
+    expect(claude.decisions.at(-1)).toEqual({ requestId: "p5-late", d: "allow" });
+    expect(nextPin()).toBeUndefined();
+  });
+
   it("the control panel sets the open quest's mode and it is pushed to the backend; the Mode key from the game changes nothing; stop interrupts", async () => {
     await hub.quick("claude", "@familiar x");
     const id = hub.view.selected!;
@@ -1451,6 +1520,105 @@ describe("always-on companion and offline honesty", () => {
     saves.mockRestore();
   });
 
+  it("async and sync saves never share a temp file or allow an older async write to clobber a newer sync commit", async () => {
+    await hub.quick("claude", "@familiar async-race");
+    const id = hub.view.selected!;
+    const file = path.join(appData, "Familiar", "threads.json");
+    const dir = path.dirname(file);
+
+    // Seed an unknown root field to verify it survives interleaved saves.
+    hub.acked = ["seed"];
+    hub.saveNow();
+    const withExtras = { ...JSON.parse(fs.readFileSync(file, "utf8")), unknownRoot: { keep: 1 } };
+    fs.writeFileSync(file, JSON.stringify(withExtras));
+    const fresh = new Hub(() => cfg, { claude, codex }, () => {});
+    (fresh as any).load();
+
+    // Pause async writeFile mid-flight while a newer synchronous save commits.
+    const nodeFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+    const actualAsyncWrite = nodeFs.promises.writeFile.bind(nodeFs.promises);
+    const gate = deferred();
+    const entered = deferred();
+    let seenAsyncPath = "";
+    const spyWrite = vi.spyOn(nodeFs.promises, "writeFile").mockImplementation((async (p: any, data: any, ...rest: any[]) => {
+      seenAsyncPath = String(p);
+      entered.resolve();
+      await gate.promise;
+      return actualAsyncWrite(p, data, ...rest);
+    }) as any);
+    syncBuiltinESMExports();
+    try {
+      fresh.acked = ["old"];
+      const asyncPromise = fresh.saveAsync();
+      await entered.promise;
+      // Distinct temp path from synchronous threads.json.tmp.
+      expect(seenAsyncPath).not.toBe(file + ".tmp");
+      expect(seenAsyncPath).toContain("threads.json.async.");
+
+      // Newer synchronous save runs while the older async write is in flight.
+      fresh.acked = ["old", "new"];
+      expect(fresh.saveNow()).toBe(true);
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).acked).toEqual(["old", "new"]);
+
+      // Release older async write; it must detect supersession, clean up its temp file, and not overwrite.
+      gate.resolve();
+      expect(await asyncPromise).toBe(true);
+      const persisted = JSON.parse(fs.readFileSync(file, "utf8"));
+      expect(persisted.acked).toEqual(["old", "new"]);
+      expect(persisted.unknownRoot).toEqual({ keep: 1 });
+      expect(fresh.storage).toBeUndefined();
+      expect(fs.readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      spyWrite.mockRestore();
+      syncBuiltinESMExports();
+    }
+
+    // Supersession during shutdown: flush completes without clobbering the final sync save.
+    const gate2 = deferred();
+    const entered2 = deferred();
+    const spyWrite2 = vi.spyOn(nodeFs.promises, "writeFile").mockImplementation((async (p: any, data: any, ...rest: any[]) => {
+      entered2.resolve();
+      await gate2.promise;
+      return actualAsyncWrite(p, data, ...rest);
+    }) as any);
+    syncBuiltinESMExports();
+    try {
+      fresh.acked = ["before-quit"];
+      const inFlight = fresh.saveAsync();
+      await entered2.promise;
+      fresh.acked = ["final-quit"];
+      expect(fresh.saveNow()).toBe(true);
+      const shutting = fresh.shutdown();
+      gate2.resolve();
+      await Promise.all([inFlight, shutting]);
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).acked).toEqual(["final-quit"]);
+      expect(fs.readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      spyWrite2.mockRestore();
+      syncBuiltinESMExports();
+    }
+
+    // Repeated failed async saves leave storage warning set and dirty=true until a save succeeds.
+    const failWrite = vi.spyOn(nodeFs.promises, "writeFile").mockRejectedValue(Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }));
+    syncBuiltinESMExports();
+    try {
+      fresh.acked = ["unsaved-1"];
+      expect(await fresh.saveAsync()).toBe(false);
+      expect(fresh.storage?.level).toBe("error");
+      fresh.acked = ["unsaved-2"];
+      expect(await fresh.saveAsync()).toBe(false);
+      expect(fresh.storage?.level).toBe("error");
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).acked).toEqual(["final-quit"]);
+    } finally {
+      failWrite.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(await fresh.saveAsync()).toBe(true);
+    expect(fresh.storage).toBeUndefined();
+    expect(JSON.parse(fs.readFileSync(file, "utf8")).acked).toEqual(["unsaved-2"]);
+    expect(fs.readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+  });
+
   it("quests idle for more than 90 days are pruned from Familiar's own store on the next start", async () => {
     await hub.quick("claude", "@familiar recent");
     const recent = hub.view.selected!;
@@ -2270,6 +2438,48 @@ describe("quest log in chats", () => {
     expect(claude.sent.at(-1)!.text).toContain("queued retry");
     await hub.quick("claude", "@familiar fix the build");
     expect(claude.sent.at(-1)!.text).toBe("fix the build");
+  });
+
+  it("per-message noCtx suppresses cached quest log and character context across urgent preemption, arriving snapshots, retries, and overlapping sends", async () => {
+    // Companion still holds a previous quest log when the player runs `/fam ask context off` + `/fam ask ...`
+    // (urgent ask overtakes the background `{ t: "quests" }` clear).
+    const secretLog = "Secret Quest [lvl 60, id 999]: [ ] Private Objective";
+    hub.handleAddon({ t: "quests", text: secretLog });
+    hub.handleAddon({ t: "ask", id: "noctx-1", text: "What is 2+2?", ctx: "should be ignored", noCtx: true });
+    await tick();
+    await tick();
+    expect(claude.sent.at(-1)!.text).toBe("What is 2+2?");
+    expect(claude.sent.at(-1)!.text).not.toContain("Secret Quest");
+    expect(claude.sent.at(-1)!.text).not.toContain("should be ignored");
+
+    // Prompt sent to the open chat while noCtx is true also suppresses context even if an older quest snapshot arrives mid-flight.
+    let release!: () => void;
+    const sendSpy = vi.spyOn(claude, "send").mockImplementationOnce(async (threadId, text) => {
+      claude.sent.push({ threadId, text });
+      await new Promise<void>((r) => { release = r; });
+    });
+    const chatId = hub.view.selected!;
+    const p1 = hub.prompt("First suppressed", undefined, true);
+    await tick();
+    // An older queued quest snapshot arrives while p1 is in flight, before p2 sends.
+    hub.handleAddon({ t: "quests", text: "Delayed Older Quest [lvl 20, id 1]: [ ] 0/1" });
+    const p2 = hub.prompt("Second suppressed", "level 20 Rogue", true);
+    release();
+    await Promise.all([p1, p2]);
+    sendSpy.mockRestore();
+    expect(claude.sent.slice(-2).map((s) => s.text)).toEqual(["First suppressed", "Second suppressed"]);
+
+    // Held-message retry preserves per-message noCtx suppression too.
+    const chat = hub.threads.get(chatId)!;
+    claude.held.add(chat.nativeId!);
+    hub.handleAddon({ t: "prompt", id: "noctx-held", text: "Held while off", noCtx: true });
+    await tick();
+    expect(hub.view.held).toMatchObject({ threadId: chatId, text: "Held while off", noCtx: true });
+    claude.held.delete(chat.nativeId!);
+    hub.action({ type: "heldRetry" }, OK);
+    await tick();
+    await tick();
+    expect(claude.sent.at(-1)!.text).toBe("Held while off");
   });
 });
 
@@ -3095,5 +3305,98 @@ describe("performance & boundary regressions (projects + hub)", () => {
     expect(t.entries.find((e) => e.id === "p:reqTail")?.approval).toBe("expired");
     expect((hub as any).inKnownFolder(path.join(extraDir, "sub", "new-child"))).toBe(true);
     expect((hub as any).inKnownFolder(outsideDir)).toBe(false);
+  });
+
+  it("refreshExternal guards against out-of-order refresh inversion, mid-flight provider disable, mid-flight adoption, dynamic .nofamiliar, and deduplicates paths with max activity (F5)", async () => {
+    const { OPT_OUT_FILE } = await import("../src/hub/projects");
+    const dirA = fs.realpathSync.native(fs.mkdtempSync(path.join(tmp, "f5-proj-a-")));
+    const dirB = fs.realpathSync.native(fs.mkdtempSync(path.join(tmp, "f5-proj-b-")));
+    const now = Date.now();
+    const codexListSpy = vi.spyOn(codex, "listThreads").mockResolvedValue([]);
+
+    // 1. Inverted overlapping refreshes: slow first refresh resolves AFTER fast second refresh and must NOT overwrite it.
+    let resolveFirst!: (rows: any[]) => void;
+    let call = 0;
+    const listSpy = vi.spyOn(claude, "listThreads").mockImplementation(() => {
+      call++;
+      if (call === 1) {
+        return new Promise((r) => {
+          resolveFirst = r;
+        });
+      }
+      return Promise.resolve([
+        { nativeId: "fresh-1", agent: "claude", cwd: dirA, title: "Fresh", updatedAt: now, origin: "desktop" },
+        { nativeId: "fresh-2", agent: "claude", cwd: dirA, title: "Fresh newer", updatedAt: now + 5000, origin: "desktop" },
+      ]);
+    });
+    const first = hub.refreshExternal();
+    const second = hub.refreshExternal();
+    await second;
+    expect([...hub.external.keys()].sort()).toEqual(["ext:claude:fresh-1", "ext:claude:fresh-2"]);
+    expect(hub.projects.byPath(dirA)?.lastActivity).toBe(now + 5000);
+    // Resolve stale first refresh with a different directory & thread -> must be discarded completely.
+    resolveFirst([{ nativeId: "stale-1", agent: "claude", cwd: dirB, title: "Stale", updatedAt: now, origin: "desktop" }]);
+    await first;
+    expect([...hub.external.keys()].sort()).toEqual(["ext:claude:fresh-1", "ext:claude:fresh-2"]);
+    expect(hub.projects.byPath(dirB)).toBeUndefined();
+
+    // 2. Provider disabled while refresh is in flight -> its staged results are dropped.
+    let releaseDisable!: (rows: any[]) => void;
+    listSpy.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          releaseDisable = r;
+        }),
+    );
+    const pDis = hub.refreshExternal();
+    cfg.providers = { ...cfg.providers, claude: { enabled: false } };
+    releaseDisable([{ nativeId: "disabled-1", agent: "claude", cwd: dirA, title: "Should drop", updatedAt: now, origin: "desktop" }]);
+    await pDis;
+    expect(hub.external.has("ext:claude:disabled-1")).toBe(false);
+    cfg.providers = { ...cfg.providers, claude: { enabled: true } };
+
+    // 3. Thread adopted mid-listing (via adoptedFrom) is filtered out at commit time.
+    let releaseAdopt!: (rows: any[]) => void;
+    listSpy.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          releaseAdopt = r;
+        }),
+    );
+    const pAdopt = hub.refreshExternal();
+    hub.threads.set("q-adopted", {
+      id: "q-adopted",
+      agent: "claude",
+      nativeId: "forked-id",
+      adoptedFrom: "orig-ext-id",
+      origin: "external",
+      projectKey: hub.projects.byPath(dirA)!.key,
+      cwd: dirA,
+      title: "Adopted",
+      mode: "ask",
+      status: "idle",
+      createdAt: now,
+      updatedAt: now,
+      entries: [],
+      todos: [],
+      unread: false,
+    });
+    releaseAdopt([{ nativeId: "orig-ext-id", agent: "claude", cwd: dirA, title: "Original", updatedAt: now, origin: "desktop" }]);
+    await pAdopt;
+    expect(hub.external.has("ext:claude:orig-ext-id")).toBe(false);
+
+    // 4. Dynamic .nofamiliar added between independent refreshes takes effect immediately (no stale cross-refresh cache).
+    listSpy.mockResolvedValue([{ nativeId: "opt-1", agent: "claude", cwd: dirB, title: "Opt test", updatedAt: now, origin: "desktop" }]);
+    await hub.refreshExternal();
+    expect(hub.external.has("ext:claude:opt-1")).toBe(true);
+    const marker = path.join(dirB, OPT_OUT_FILE);
+    fs.writeFileSync(marker, "");
+    await hub.refreshExternal();
+    expect(hub.external.has("ext:claude:opt-1")).toBe(false);
+    fs.unlinkSync(marker);
+    await hub.refreshExternal();
+    expect(hub.external.has("ext:claude:opt-1")).toBe(true);
+    listSpy.mockRestore();
+    codexListSpy.mockRestore();
   });
 });

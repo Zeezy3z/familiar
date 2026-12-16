@@ -710,9 +710,35 @@ describe("chat from the game", () => {
     advance(2);
     expect(last("prompt").text).toBe("anything new?");
     expect(last("prompt").ctx).toBeUndefined();
+    expect(last("prompt").noCtx).toBe(true);
     expect(last("quests").text).toBeUndefined(); // disabled is not an empty quest log
-    vm.run(`MOCK.quests = {}; SlashCmdList.FAMILIAR("ask context on")`);
-    advance(2);
+
+    // Immediate /fam ask after disabling context preempts the background quests clear AND carries noCtx=true,
+    // which is also retained in the outbox across /fam resend even if context is later re-enabled.
+    const beforeOff = messages.length;
+    vm.run(`
+      NS.db.outbox = {}
+      MOCK.quests = { { id = 111, title = "Secret Quest", level = 20, complete = false, objectives = {} } }
+      SlashCmdList.FAMILIAR("ask context on")
+      SlashCmdList.FAMILIAR("ask context off")
+      SlashCmdList.FAMILIAR("ask quiet question")
+    `);
+    advance(3);
+    const seqMsgs = messages.slice(beforeOff);
+    const askIdx = seqMsgs.findIndex((m) => m.t === "ask" && m.text === "quiet question");
+    const clearIdx = seqMsgs.findIndex((m) => m.t === "quests" && m.text === undefined);
+    expect(askIdx).toBeGreaterThanOrEqual(0);
+    expect(clearIdx).toBeGreaterThan(askIdx); // urgent ask preempted background quests clear
+    expect(seqMsgs[askIdx].noCtx).toBe(true);
+    expect(seqMsgs[askIdx].ctx).toBeUndefined();
+    expect(vm.run(`return tostring(NS.db.outbox[1].noCtx)`)).toBe("true");
+    // Re-enable context and resend: the previously suppressed outbox item still carries noCtx=true!
+    const beforeResend = messages.length;
+    vm.run(`MOCK.quests = {}; SlashCmdList.FAMILIAR("ask context on"); SlashCmdList.FAMILIAR("resend")`);
+    advance(3);
+    const resent = messages.slice(beforeResend).find((m) => m.t === "ask" && m.text === "quiet question");
+    expect(resent?.noCtx).toBe(true);
+    expect(resent?.ctx).toBeUndefined();
     expect(last("quests").text).toBe(""); // explicitly enabled, genuinely empty
   });
 });
@@ -1377,6 +1403,79 @@ describe("performance & correctness regressions (addon)", () => {
       return table.concat(seen, ",")
     `);
     expect(poppedPayloads).toBe("urg2,urg3,bgA,bgB");
+
+    // Preempted multichunk replacement: A0 -> U0 -> A1 -> A2 -> B0 (A's remaining chunks survive U preemption + B replacement).
+    const preemptOrder = tr.run(`
+      local cap = NS.Link.payloadCapacity(NS.Link.cols, NS.Link.rows)
+      local seq = {}
+      local origEncode = NS.Link.encodeFrame
+      NS.Link.encodeFrame = function(cols, rows, s, flags, msgId, idx, count, payload)
+        if payload ~= "" then
+          seq[#seq + 1] = payload:sub(1, 1) .. tostring(idx) .. (flags == NS.Link.FLAG_REPEAT and "r" or "")
+        end
+        return origEncode(cols, rows, s, flags, msgId, idx, count, payload)
+      end
+      local msgA = string.rep("A", cap * 2 + 10) -- 3 chunks: A0, A1, A2
+      assert(NS.Link.Enqueue(msgA, { key = "quests" }))
+      assert(NS.Link.QueueDepth() == 3)
+      -- Emit A0
+      MOCK.time = MOCK.time + 0.1
+      NS.Link.Step(MOCK.time); NS.Link.Step(MOCK.time)
+      assert(NS.Link.QueueDepth() == 2)
+      -- Urgent U0 preempts A while A1, A2 are still queued
+      assert(NS.Link.Enqueue("U-urgent", { urgent = true }))
+      MOCK.time = MOCK.time + 0.1
+      NS.Link.Step(MOCK.time); NS.Link.Step(MOCK.time)
+      -- Now B arrives with the same key "quests" while U0 is current; C then replaces unstarted B!
+      assert(NS.Link.Enqueue("B-superseded", { key = "quests" }))
+      assert(NS.Link.Enqueue("C-final", { key = "quests" }))
+      assert(NS.Link.QueueDepth() == 3) -- A1, A2, C0
+      while NS.Link.QueueDepth() > 0 do
+        MOCK.time = MOCK.time + 0.1
+        NS.Link.Step(MOCK.time); NS.Link.Step(MOCK.time)
+      end
+      NS.Link.encodeFrame = origEncode
+      return table.concat(seq, ",")
+    `);
+    expect(preemptOrder).toBe("A0,U0,A1,A2,C0");
+
+    // Reliable multi-chunk interleaving with urgent message, 1000 keyed replacements retain 1 node, and maxPayload boundary.
+    const lazyChecks = tr.run(`
+      local cap = NS.Link.payloadCapacity(NS.Link.cols, NS.Link.rows)
+      local seq = {}
+      local origEncode = NS.Link.encodeFrame
+      NS.Link.encodeFrame = function(cols, rows, s, flags, msgId, idx, count, payload)
+        if payload ~= "" then
+          seq[#seq + 1] = payload:sub(1, 1) .. tostring(idx) .. (flags == NS.Link.FLAG_REPEAT and "r" or "")
+        end
+        return origEncode(cols, rows, s, flags, msgId, idx, count, payload)
+      end
+      assert(NS.Link.Enqueue(string.rep("R", cap + 5), { reliable = true })) -- 2 chunks x 2 passes = 4 frames
+      assert(NS.Link.QueueDepth() == 4)
+      MOCK.time = MOCK.time + 0.1
+      NS.Link.Step(MOCK.time); NS.Link.Step(MOCK.time) -- R0
+      assert(NS.Link.Enqueue("U!", { urgent = true }))
+      while NS.Link.QueueDepth() > 0 do
+        MOCK.time = MOCK.time + 0.1
+        NS.Link.Step(MOCK.time); NS.Link.Step(MOCK.time)
+      end
+      -- 1000 keyed replacements must leave only 1 descriptor in the queue and exact QueueDepth.
+      for i = 1, 1000 do
+        assert(NS.Link.Enqueue("L" .. tostring(i), { key = "layout", urgent = true }))
+      end
+      assert(NS.Link.QueueDepth() == 1)
+      -- Oversized payload (> maxPayload) fails cleanly without replacing queued keyed message; exact maxPayload succeeds.
+      assert(not NS.Link.Enqueue(string.rep("X", NS.Link.maxPayload() + 1), { key = "layout", urgent = true }))
+      assert(NS.Link.QueueDepth() == 1)
+      assert(NS.Link.Enqueue(string.rep("M", NS.Link.maxPayload()), { key = "max" }))
+      assert(NS.Link.QueueDepth() == 256) -- 1 layout + 255 max chunks
+      -- Clear max by replacing with 1-chunk keyed message and drain both.
+      assert(NS.Link.Enqueue("M1", { key = "max" }))
+      assert(NS.Link.QueueDepth() == 2)
+      NS.Link.encodeFrame = origEncode
+      return table.concat(seq, ",")
+    `);
+    expect(lazyChecks).toBe("R0,U0,R1,R0r,R1r");
   });
 
   it("row hover tracking highlights hovered row, switches rows, and clears on leave or hide", () => {

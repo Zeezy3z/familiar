@@ -419,10 +419,19 @@ function luaScale(s: number): string {
 }
 
 export class SnapshotWriter {
+  private static readonly MAX_RETRIES = 3;
+  private static readonly RETRY_BASE_MS = 2000;
   private timer?: NodeJS.Timeout;
-  private last = "";
+  private retryTimer?: NodeJS.Timeout;
+  private retries = 0;
+  private last?: { path: string; body: string };
   constructor(private hub: Hub, private file: () => string | null, private log: (s: string) => void) {}
   schedule() {
+    this.retries = 0;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
     if (this.timer) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
@@ -430,17 +439,36 @@ export class SnapshotWriter {
     }, 3000);
   }
   /** `force`: write even if nothing changed (heartbeat); `stopping`: mark the companion as closed. */
-  writeNow(opts: { force?: boolean; stopping?: boolean } = {}) {
+  writeNow(opts: { force?: boolean; stopping?: boolean } = {}): boolean {
+    if (opts.stopping) {
+      if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+      if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = undefined; }
+    }
     const f = this.file();
-    if (!f || !fs.existsSync(path.dirname(f))) return;
+    if (!f || !fs.existsSync(path.dirname(f))) return false;
     const text = buildSnapshot(this.hub, opts);
     const body = text.replace(/generatedAt = \d+/, "");
-    if (body === this.last && !opts.force && !opts.stopping) return;
-    this.last = body;
+    if (this.last?.path === f && this.last.body === body && !opts.force && !opts.stopping) return true;
     try {
       writeFileAtomic(f, text);
+      this.last = { path: f, body };
+      this.retries = 0;
+      if (this.retryTimer) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = undefined;
+      }
+      return true;
     } catch (e) {
       this.log("[sync] write failed: " + e);
+      if (!opts.stopping && this.retries < SnapshotWriter.MAX_RETRIES && !this.retryTimer && !this.timer) {
+        const delay = SnapshotWriter.RETRY_BASE_MS * (1 << this.retries);
+        this.retries++;
+        this.retryTimer = setTimeout(() => {
+          this.retryTimer = undefined;
+          this.writeNow();
+        }, delay);
+      }
+      return false;
     }
   }
 }

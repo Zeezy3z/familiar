@@ -147,12 +147,38 @@ export interface RenderModel {
 
 let seq = 0;
 
-export function buildModel(hub: Hub, link: { linked: boolean; fps: number }): RenderModel {
+/** Presentation-only summary cache reused exclusively across proven append-only streaming deltas
+ * (when `hub.structuralSeq` is unchanged). Never used as authority for approvals or dispatch. */
+export interface ModelSummaryCache {
+  structuralSeq: number;
+  anyPending: boolean;
+  attention: AttentionItem[];
+}
+
+export function buildModel(hub: Hub, link: { linked: boolean; fps: number }, cache?: ModelSummaryCache): RenderModel {
   const v = hub.view;
-  const threads = [...hub.threads.values()];
-  const anyPending = threads.some((t) => t.status === "approval");
   const sel = hub.selectedThread();
-  const attention = attentionItems(hub);
+  let anyPending: boolean;
+  let attention: AttentionItem[];
+  if (cache && cache.structuralSeq === hub.structuralSeq) {
+    anyPending = cache.anyPending;
+    attention = [...cache.attention];
+  } else {
+    anyPending = false;
+    for (const t of hub.threads.values()) {
+      if (t.status === "approval") {
+        anyPending = true;
+        break;
+      }
+    }
+    attention = attentionItems(hub);
+    if (cache) {
+      cache.structuralSeq = hub.structuralSeq;
+      cache.anyPending = anyPending;
+      cache.attention = attention;
+      attention = [...attention];
+    }
+  }
   const m: RenderModel = {
     storage: hub.storage,
     quiet: !!hub.cfg().quiet,
@@ -420,15 +446,14 @@ function detail(hub: Hub, linked: boolean): DetailModel {
               at: 0,
             }),
           ),
-        ).map((e) => ({
-          id: e.id,
-          kind: e.kind,
-          text: e.text,
-          name: e.name,
-          status: e.status,
-          output: hub.view.expanded.has(e.id) ? e.output : undefined,
-          expanded: hub.view.expanded.has(e.id),
-        })),
+        ).map((e) => {
+          const expanded = hub.view.expanded.has(e.id);
+          const out: EntryView = { id: e.id, kind: e.kind, text: e.text, expanded };
+          if (e.name !== undefined) out.name = e.name;
+          if (e.status !== undefined) out.status = e.status;
+          if (expanded && e.output !== undefined) out.output = e.output;
+          return out;
+        }),
         loading: history?.loading ?? false,
         historyError: history?.error ?? (!hist && !history?.loading ? "History hasn't been loaded yet." : undefined),
         historyEmpty: !!hist && !hist.length && !history?.loading && !history?.error,
@@ -462,6 +487,17 @@ function threadDetail(hub: Hub, t: Thread): DetailModel {
         .filter(Boolean)
         .join(" · ")
     : undefined;
+  const win = hub.view.window[t.id] ?? 150;
+  const sliceStart = Math.max(0, t.entries.length - win);
+  const oldestPendingIdx = t.entries.findIndex((e) => e.kind === "approval" && e.approval === "pending");
+  let windowEntries = t.entries.slice(sliceStart);
+  let hiddenBefore = sliceStart;
+  // Always project the oldest pending approval (the one hub.pendingApproval() and the Approve key
+  // target) so Glass pins the exact same card even when 150+ newer entries have arrived since.
+  if (oldestPendingIdx >= 0 && oldestPendingIdx < sliceStart) {
+    windowEntries = [t.entries[oldestPendingIdx], ...windowEntries];
+    hiddenBefore = sliceStart - 1;
+  }
   return {
     kind: "thread",
     id: t.id,
@@ -478,27 +514,33 @@ function threadDetail(hub: Hub, t: Thread): DetailModel {
     todoNote: t.todoNote,
     held: hub.view.held?.threadId === t.id ? { text: hub.view.held.text, hash: textHash(hub.view.held.text) } : undefined,
     handOff: t.nativeId && hub.backends[t.agent]?.handOff && t.status !== "running" && t.status !== "approval" ? { app: providerInfo(t.agent).label } : undefined,
-    more: t.entries.length > (hub.view.window[t.id] ?? 150),
-    entries: groupTools(hub, t.entries.slice(-(hub.view.window[t.id] ?? 150))).map((e) => ({
-      id: e.id,
-      kind: e.kind,
-      text: e.text,
-      streaming: e.streaming,
-      name: e.name,
-      status: e.status,
-      output: hub.view.expanded.has(e.id) ? e.output : undefined,
-      expanded: hub.view.expanded.has(e.id),
-      title: e.title,
-      approval: e.approval,
-      canAlways: e.canAlways,
-      options: e.options,
-      requestId: e.requestId,
-      level: e.level,
-      cut: e.cut,
-      incomplete: e.incomplete,
-      refused: e.refused && e.approval === "pending" ? refusedLine(e.refused.why, hub.cfg()) : undefined,
-    })),
+    more: hiddenBefore > 0,
+    entries: (() => {
+      const c = hub.cfg();
+      return groupTools(hub, windowEntries).map((e) => projectEntryView(e, hub.view.expanded.has(e.id), c));
+    })(),
   };
+}
+
+/** Sparse EntryView projection: omits explicit `undefined` optional fields so IPC structured clone
+ * does not serialize ~12 unused keys per entry, while preserving every defined value (`false`,
+ * `0`, `""`, approval, and tool fields). */
+function projectEntryView(e: Entry, expanded: boolean, c: Config): EntryView {
+  const out: EntryView = { id: e.id, kind: e.kind, text: e.text, expanded };
+  if (e.streaming !== undefined) out.streaming = e.streaming;
+  if (e.name !== undefined) out.name = e.name;
+  if (e.status !== undefined) out.status = e.status;
+  if (expanded && e.output !== undefined) out.output = e.output;
+  if (e.title !== undefined) out.title = e.title;
+  if (e.approval !== undefined) out.approval = e.approval;
+  if (e.canAlways !== undefined) out.canAlways = e.canAlways;
+  if (e.options !== undefined) out.options = e.options;
+  if (e.requestId !== undefined) out.requestId = e.requestId;
+  if (e.level !== undefined) out.level = e.level;
+  if (e.cut !== undefined) out.cut = e.cut;
+  if (e.incomplete !== undefined) out.incomplete = e.incomplete;
+  if (e.refused && e.approval === "pending") out.refused = refusedLine(e.refused.why, c);
+  return out;
 }
 
 /** The red line a refused card shows until the next decision (the toast says it too, but expires).

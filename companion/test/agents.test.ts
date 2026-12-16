@@ -282,7 +282,14 @@ describe("one owner per thread: the agent's own app or Familiar", () => {
       (backend as any).rpc = {
         request: async (method: string, params: any) => {
           calls.push({ method, params });
-          if (method === "thread/list") return { data: [{ id: "app-thread", name: "In the app", cwd: "D:\\src\\X" }, { id: "idle-thread", name: "Idle", cwd: "D:\\src\\X" }] };
+          if (method === "thread/list")
+            return {
+              data: [
+                { id: "app-thread", name: "In the app", cwd: "D:\\src\\X" },
+                { id: "idle-thread", name: "Idle", cwd: "D:\\src\\X" },
+                { id: "mine", name: "Owned by Familiar", cwd: "D:\\src\\X" },
+              ],
+            };
           return { thread: { id: "mine" }, model: "gpt-test" };
         },
       };
@@ -290,16 +297,21 @@ describe("one owner per thread: the agent's own app or Familiar", () => {
       fs.writeFileSync(path.join(locks, "app-thread.lock"), "");
       expect(backend.heldElsewhere("app-thread")).toBe(true);
       expect(backend.heldElsewhere("idle-thread")).toBe(false);
-      expect((await backend.listThreads({})).map((t) => [t.nativeId, t.open])).toEqual([["app-thread", true], ["idle-thread", false]]);
-      // Familiar's own app-server takes the same lock while it has the thread: that's not "elsewhere".
+      expect((await backend.listThreads({})).map((t) => [t.nativeId, t.open])).toEqual([["app-thread", true], ["idle-thread", false], ["mine", false]]);
+      // Familiar's own app-server takes the same lock while it has the thread: that's not "elsewhere"
+      // in either sync heldElsewhere() or async listThreads().
       await backend.open({ threadId: "q1", cwd: "D:\\src\\X", mode: "ask" });
       fs.writeFileSync(path.join(locks, "mine.lock"), "");
       expect(backend.heldElsewhere("mine")).toBe(false);
+      expect((await backend.listThreads({})).map((t) => [t.nativeId, t.open])).toEqual([["app-thread", true], ["idle-thread", false], ["mine", false]]);
       expect(await backend.handOff("q1", "mine")).toBe("codex://threads/mine");
       expect(calls.at(-1)).toEqual({ method: "thread/unsubscribe", params: { threadId: "mine" } });
       expect(backend.isOpen("q1")).toBe(false);
       fs.rmSync(path.join(locks, "mine.lock")); // the app-server drops its lock once unsubscribed
       expect(backend.heldElsewhere("mine")).toBe(false);
+      // Missing thread-writer-locks directory returns open=false cleanly without throwing.
+      fs.rmSync(locks, { recursive: true, force: true });
+      expect((await backend.listThreads({})).map((t) => [t.nativeId, t.open])).toEqual([["app-thread", false], ["idle-thread", false], ["mine", false]]);
     } finally {
       if (before === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = before;

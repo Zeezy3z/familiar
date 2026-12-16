@@ -292,7 +292,7 @@ troubleshooting?.addEventListener("toggle", () => {
   if (troubleshooting.open && lastStatus) renderTroubleshooting(lastStatus);
 });
 
-function renderTroubleshooting(s: any) {
+function renderTroubleshootingLink(s: any) {
   if (troubleshooting && !troubleshooting.open) return;
   const c = s.capture ?? {};
   setInner("link", kv([
@@ -306,6 +306,20 @@ function renderTroubleshooting(s: any) {
     ["Quests", String(s.threads ?? 0)],
     ...(c.error ? [["Error", c.error, "err"] as [string, unknown, string]] : []),
   ]));
+}
+
+function applyMetrics(m: any) {
+  if (!lastStatus || !m || typeof m !== "object") return;
+  if (m.capture && typeof m.capture === "object") {
+    lastStatus.capture = { ...(lastStatus.capture ?? {}), ...m.capture };
+  }
+  if ("lastMsgAgo" in m) lastStatus.lastMsgAgo = m.lastMsgAgo;
+  renderTroubleshootingLink(lastStatus);
+}
+
+function renderTroubleshooting(s: any) {
+  if (troubleshooting && !troubleshooting.open) return;
+  renderTroubleshootingLink(s);
   const g = s.game;
   const installRow: [string, unknown, string] = ["Install", s.install ? (g ? s.install.flavor : s.install.dir) : s.installError ?? "not found", s.install ? "" : "warn"];
   const clientRow: [string, unknown, string][] = s.wow ? [["Client", s.wow.text, s.wow.level === "ok" ? "ok" : "warn"]] : [];
@@ -629,6 +643,7 @@ btn("b-suggest", "Opened a pre-filled GitHub issue in your browser. Nothing is s
   bridge.invoke("suggest", ($("suggest-text") as HTMLTextAreaElement).value));
 
 bridge.on("status", render);
+bridge.on("metrics", applyMetrics);
 bridge.on("log", addLog);
 bridge.invoke("status").then(render);
 bridge.invoke("logs").then((lines: string[]) => appendLogs(lines));

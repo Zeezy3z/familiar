@@ -3,7 +3,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { ControlBridge } from "../shared/bridge";
 
-const IN = new Set(["status", "log"]);
+const IN = new Set(["status", "metrics", "log"]);
 
 contextBridge.exposeInMainWorld("familiar", {
   on(channel: string, cb: (data: any) => void) {

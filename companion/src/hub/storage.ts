@@ -88,6 +88,7 @@ export class ThreadStore {
   private writeSeq = 0;
   private lastSerialized?: string;
   private pendingData?: StoredQuests;
+  private draining = false;
   private inflight?: Promise<void>;
   code = "other";
   /** The last read found no saved-quest file at all: Familiar's first run on this profile. */
@@ -178,39 +179,52 @@ export class ThreadStore {
   async writeAsync(data: StoredQuests): Promise<boolean> {
     if (this.blocked) return false;
     this.pendingData = data;
-    if (!this.inflight) {
-      this.inflight = this.drainAsync().finally(() => {
-        this.inflight = undefined;
-      });
+    while (!this.blocked) {
+      if (!this.draining) {
+        if (!this.pendingData) break;
+        this.draining = true;
+        const p = this.drainAsync();
+        this.inflight = p;
+        await p;
+        if (this.inflight === p) this.inflight = undefined;
+        if (!this.pendingData) break;
+      } else if (this.inflight) {
+        await this.inflight;
+      } else {
+        break;
+      }
     }
-    await this.inflight;
     return !this.blocked && !this.writeError;
   }
 
   private async drainAsync() {
-    while (this.pendingData && !this.blocked) {
-      const data = this.pendingData;
-      this.pendingData = undefined;
-      const text = this.serialize(data);
-      if (!this.original && !this.writeError && text === this.lastSerialized) continue;
-      const seq = ++this.writeSeq;
-      const expected = this.original;
-      try {
-        const wrote = await writeFileAtomicAsync(this.file, text, expected, () => seq === this.writeSeq);
-        if (!wrote || seq !== this.writeSeq) continue;
-        this.original = undefined;
-        this.writeError = false;
-        this.lastSerialized = text;
-      } catch (e) {
-        if (seq !== this.writeSeq) continue; // Superseded by a newer sync write.
-        this.code = storageCode(e);
-        if (this.code === "ESTALE") this.blocked = "conflict";
-        else this.writeError = true;
+    try {
+      while (this.pendingData && !this.blocked) {
+        const data = this.pendingData;
+        this.pendingData = undefined;
+        const text = this.serialize(data);
+        if (!this.original && !this.writeError && text === this.lastSerialized) continue;
+        const seq = ++this.writeSeq;
+        const expected = this.original;
+        try {
+          const wrote = await writeFileAtomicAsync(this.file, text, expected, () => seq === this.writeSeq);
+          if (!wrote || seq !== this.writeSeq) continue;
+          this.original = undefined;
+          this.writeError = false;
+          this.lastSerialized = text;
+        } catch (e) {
+          if (seq !== this.writeSeq) continue; // Superseded by a newer sync write.
+          this.code = storageCode(e);
+          if (this.code === "ESTALE") this.blocked = "conflict";
+          else this.writeError = true;
+        }
       }
+    } finally {
+      this.draining = false;
     }
   }
 
   async flush(): Promise<void> {
-    if (this.inflight) await this.inflight;
+    while (this.inflight) await this.inflight;
   }
 }

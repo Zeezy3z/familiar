@@ -8,7 +8,7 @@ import type { DetailModel, EntryView, RenderModel, Row, TrackerLine } from "../h
 import { threadState } from "./thread-state";
 import { approvalPreview } from "./approval-preview";
 import { ByteLruCache } from "./md-cache";
-import { splitStreamingMarkdown } from "./stream-md";
+import { OpenFenceBuffer, StreamingMarkdownSplitter, type StreamingSplit } from "./stream-md";
 import type { GlassBridge } from "../main/preload-overlay";
 import { CUES, type Cue, DEFAULT_CUE_VOLUME, playCue } from "../shared/cues";
 import { INCOMPLETE_REQUEST, REPLY_READY, needYou, repliesReady } from "../shared/words";
@@ -130,11 +130,24 @@ function currentReadingPlace(): ReadingPlace {
   const viewTop = top + (els.content.querySelector<HTMLElement>(".qhead")?.offsetHeight ?? 0);
   let anchor: string | undefined;
   let anchorTop = Infinity;
-  if (!follow) for (const [id, { el }] of entryCache) {
-    if (el.parentElement !== els.content) continue; // the pinned request is not part of the scroll
-    if (el.offsetTop + el.offsetHeight > viewTop && el.offsetTop < anchorTop) {
-      anchor = id;
-      anchorTop = el.offsetTop;
+  if (!follow && orderedEntries.length) {
+    // orderedEntries is kept in DOM order inside els.content (excluding #pinned), so
+    // offsetTop + offsetHeight is monotonically non-decreasing; binary-search for the first
+    // entry extending past viewTop.
+    let lo = 0;
+    let hi = orderedEntries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const el = orderedEntries[mid].el;
+      if (el.offsetTop + el.offsetHeight > viewTop) hi = mid;
+      else lo = mid + 1;
+    }
+    if (lo < orderedEntries.length) {
+      const hit = orderedEntries[lo];
+      if (hit.el.parentElement === els.content) {
+        anchor = hit.el.dataset.id;
+        anchorTop = hit.el.offsetTop;
+      }
     }
   }
   // Anchor relative to the readable area beneath the sticky header. Loading/error controls can
@@ -357,14 +370,21 @@ function schedulePainted() {
     bridge.painted(list);
   }, 0);
 }
+function isTopmostFivePoint(el: HTMLElement, b: DOMRect): boolean {
+  if (!b.width || !b.height) return false;
+  return [[0.5, 0.5], [0.1, 0.2], [0.9, 0.2], [0.1, 0.8], [0.9, 0.8]].every(([fx, fy]) =>
+    el.contains(document.elementFromPoint(b.left + b.width * fx, b.top + b.height * fy)),
+  );
+}
 function paintedButtons() {
   const buttons = els.detail.querySelectorAll<HTMLElement>(PAINTED);
   if (!buttons.length) return [];
   const W = window.innerWidth, H = window.innerHeight;
   const frac = (b: DOMRect): Rect => [b.left / W, b.top / H, b.width / W, b.height / H];
   const areaRects = new Map<HTMLElement, DOMRect>();
-  const out: { act: { type: string }; rect: Rect; card: Rect; sig: string }[] = [];
+  const out: { act: { type: string }; rect: Rect; card: Rect; sig: string; keyOnly?: boolean }[] = [];
   for (const el of buttons) {
+    const keyOnly = !el.dataset.act && !!el.dataset.grant;
     const act = JSON.parse(el.dataset.grant ?? el.dataset.act!);
     if (!(GRANTS.has(act.type) || act.type === "copyReply") || act.decision === "deny") continue;
     const card = el.closest<HTMLElement>(".card, .entry")!;
@@ -377,8 +397,7 @@ function paintedButtons() {
     }
     const b = el.getBoundingClientRect();
     if (!b.width || !b.height || b.left < view.left || b.right > view.right || b.top < view.top || b.bottom > view.bottom) continue;
-    const onTop = [[0.5, 0.5], [0.1, 0.2], [0.9, 0.2], [0.1, 0.8], [0.9, 0.8]].every(([fx, fy]) => el.contains(document.elementFromPoint(b.left + b.width * fx, b.top + b.height * fy)));
-    if (!onTop) continue;
+    if (!isTopmostFivePoint(el, b)) continue;
     // The card as far as it shows: a long reply (or card) runs past the pane, and past the window.
     const c = card.getBoundingClientRect();
     const seen = new DOMRect(Math.max(c.left, view.left), Math.max(c.top, view.top), 0, 0);
@@ -386,7 +405,7 @@ function paintedButtons() {
     seen.height = Math.min(c.bottom, view.bottom) - seen.y;
     // Main keys a proof on type + quest + request + decision or label: a Copy names its reply as the label.
     const reported = act.type === "copyReply" ? { type: act.type, thread: act.thread, label: act.entry } : act;
-    out.push({ act: reported, rect: frac(b), card: frac(seen), sig: cardTextHash(card) });
+    out.push({ act: reported, rect: frac(b), card: frac(seen), sig: cardTextHash(card), ...(keyOnly ? { keyOnly: true } : {}) });
   }
   return out.sort((a, b) => Number(a.act.type === "copyReply") - Number(b.act.type === "copyReply"));
 }
@@ -489,16 +508,59 @@ function renderRows(rows: Row[], title: string) {
   setHtml(els.rows, html);
 }
 
+interface OpenFenceDom {
+  bodyStart: number;
+  buf: OpenFenceBuffer;
+  codeText: Text;
+}
+interface StreamDomState {
+  prefixLen: number;
+  stableEl: HTMLElement;
+  tailEl: HTMLElement;
+  splitter: StreamingMarkdownSplitter;
+  fence?: OpenFenceDom;
+}
 interface CachedEntry {
   sig: string;
   identity: string;
   text?: string;
   output?: string;
   el: HTMLElement;
-  stream?: { prefixLen: number; stableEl: HTMLElement; tailEl: HTMLElement };
+  stream?: StreamDomState;
 }
 const entryCache = new Map<string, CachedEntry>();
+let orderedEntries: CachedEntry[] = [];
 let lastDetailKey = "";
+
+/** Render the active streaming tail: unambiguous top-level open code fences stream literally into
+ * a persistent `<pre class="code"><code class="hljs">` Text node (never touching an HTML sink and
+ * never using the fence info string in HTML/attributes), while everything else goes through `md()`. */
+function renderStreamingTail(stream: StreamDomState, text: string, split: StreamingSplit, appended: boolean) {
+  if (split.openFence) {
+    if (appended && stream.fence && stream.fence.bodyStart === split.openFence.bodyStart && text.length >= stream.fence.buf.processedEnd) {
+      const delta = stream.fence.buf.consume(text);
+      if (delta) stream.fence.codeText.appendData(delta);
+      return;
+    }
+    const pre = document.createElement("pre");
+    pre.className = "code";
+    const code = document.createElement("code");
+    code.className = "hljs";
+    const buf = new OpenFenceBuffer();
+    buf.reset(split.openFence.bodyStart);
+    const codeText = document.createTextNode(buf.consume(text));
+    code.appendChild(codeText);
+    pre.appendChild(code);
+    const caret = document.createElement("span");
+    caret.className = "caret";
+    caret.textContent = "▍";
+    stream.tailEl.replaceChildren(pre, caret);
+    stream.fence = { bodyStart: split.openFence.bodyStart, buf, codeText };
+    return;
+  }
+  stream.fence = undefined;
+  stream.tailEl.innerHTML = `${md(split.tail, true)}<span class="caret">▍</span>`;
+}
 
 function entrySig(e: EntryView, d: ThreadDetail, isPinned: boolean, blur: boolean): string {
   const card = e.kind === "approval"
@@ -516,8 +578,10 @@ function renderDetail(d: DetailModel) {
   if (key !== lastDetailKey) {
     rememberReadingPlace();
     els.content.innerHTML = "";
+    lastHtml.delete(els.content);
     pin(undefined);
     entryCache.clear();
+    orderedEntries = [];
     lastDetailKey = key;
     detailsOpen = false;
     focusReviewOpen = false;
@@ -527,9 +591,13 @@ function renderDetail(d: DetailModel) {
     restorePlace = place ?? { top: 0, follow };
   }
   if (d.kind !== "thread") {
-    els.content.innerHTML = storage + (layout?.focus
-      ? `<div class="notice">Use Full view below to choose or start a conversation. Your unfinished reply stays in the composer.</div>`
-      : staticDetail(d));
+    setHtml(
+      els.content,
+      storage +
+        (layout?.focus
+          ? `<div class="notice">Use Full view below to choose or start a conversation. Your unfinished reply stays in the composer.</div>`
+          : staticDetail(d)),
+    );
     return;
   }
   // Header + objectives are cheap; entries are keyed and only re-rendered when they change.
@@ -590,6 +658,7 @@ function renderDetail(d: DetailModel) {
   const pinId = d.external ? undefined : d.entries.find((e) => e.kind === "approval" && e.approval === "pending")?.id;
   let pinned: HTMLElement | undefined;
   const blur = blurOn();
+  orderedEntries = [];
   for (const e of d.entries) {
     seen.add(e.id);
     // Slice IDs can be reused for different desktop messages, including equal-length text.
@@ -610,24 +679,34 @@ function renderDetail(d: DetailModel) {
       c.identity = `${e.kind}\0${e.name ?? ""}\0${text}`;
       const streamable = (e.kind === "assistant" || e.kind === "reasoning") && !!e.streaming;
       if (streamable) {
-        const { stable, tail } = splitStreamingMarkdown(text);
-        const canAppend = !!c.stream && c.sig === sig && (c.text !== undefined) &&
-          text.startsWith(c.text.slice(0, c.stream.prefixLen));
-        if (canAppend && c.stream) {
-          if (stable.length > c.stream.prefixLen) {
-            c.stream.stableEl.insertAdjacentHTML("beforeend", md(stable.slice(c.stream.prefixLen), false));
-            c.stream.prefixLen = stable.length;
+        const splitter = c.stream?.splitter ?? new StreamingMarkdownSplitter();
+        const split = splitter.update(text);
+        const prevText = c.text ?? "";
+        // Reuse the incremental stream DOM only when sig matches, the finalized prefix did NOT
+        // retract (e.g. from a late reference link definition), and bytes before prefixLen are unchanged.
+        const canReuse =
+          !!c.stream &&
+          c.sig === sig &&
+          split.stable.length >= c.stream.prefixLen &&
+          text.length >= c.stream.prefixLen &&
+          (c.stream.prefixLen === 0 || text.startsWith(prevText.slice(0, c.stream.prefixLen)));
+        if (canReuse && c.stream) {
+          const appended = text.length >= prevText.length && text.startsWith(prevText);
+          if (split.stable.length > c.stream.prefixLen) {
+            c.stream.stableEl.insertAdjacentHTML("beforeend", md(split.stable.slice(c.stream.prefixLen), false));
+            c.stream.prefixLen = split.stable.length;
+            c.stream.fence = undefined;
           }
-          c.stream.tailEl.innerHTML = `${md(tail, true)}<span class="caret">▍</span>`;
+          renderStreamingTail(c.stream, text, split, appended);
         } else {
           c.el.className = `entry ${e.kind} streaming${e.level ? " " + e.level : ""}`;
           const revealAct = blur ? ` data-act="${REVEAL}"` : "";
           c.el.innerHTML = `<div class="body md"${revealAct}><div class="md-stable"></div><div class="md-tail"></div></div>`;
           const stableEl = c.el.querySelector<HTMLElement>(".md-stable")!;
           const tailEl = c.el.querySelector<HTMLElement>(".md-tail")!;
-          if (stable) stableEl.innerHTML = md(stable, false);
-          tailEl.innerHTML = `${md(tail, true)}<span class="caret">▍</span>`;
-          c.stream = { prefixLen: stable.length, stableEl, tailEl };
+          if (split.stable) stableEl.innerHTML = md(split.stable, false);
+          c.stream = { prefixLen: split.stable.length, stableEl, tailEl, splitter };
+          renderStreamingTail(c.stream, text, split, false);
         }
         cardHashCache.delete(c.el);
         c.sig = sig;
@@ -647,6 +726,7 @@ function renderDetail(d: DetailModel) {
       pinned = c.el;
       continue;
     }
+    orderedEntries.push(c);
     if (prev.nextSibling !== c.el) prev.after(c.el);
     prev = c.el;
   }
@@ -661,7 +741,7 @@ function renderDetail(d: DetailModel) {
   // covers exactly that text (hub textCardAct).
   const about = (type: string, hash: string) => ({ type, thread: d.id, hash });
   // Confirmation before continuing a desktop-app conversation (always last).
-  let conf =els.content.querySelector<HTMLElement>(".confirm");
+  let conf = els.content.querySelector<HTMLElement>(".confirm");
   if (d.confirm) {
     if (!conf) {
       conf = document.createElement("div");
@@ -673,13 +753,19 @@ function renderDetail(d: DetailModel) {
       : d.confirm.fork
         ? "It's open in another app right now, so Familiar continues a copy (fork); that app won't show the replies. Close it there first to keep one conversation."
         : "Familiar continues this same conversation; you'll see these turns there the next time you open it.";
-    conf.innerHTML = `<div class="card-h">Continue this desktop conversation?</div>
+    const confHtml = `<div class="card-h">Continue this desktop conversation?</div>
       <div class="card-b">${esc(d.project)} - ${esc(d.title)}<br><i>${why} You're only asked once per conversation.</i></div>
       <pre class="card-b">${esc(d.confirm.text)}</pre>
       <div class="btns">${d.confirm.retry ? `<span class="btn ok" data-act="${attr(about("adoptRetry", d.confirm.hash))}">Retry</span>` : ""}<span class="btn${d.confirm.retry ? "" : " ok"}" data-act="${attr(about("adoptConfirm", d.confirm.hash))}">${d.confirm.fork ? "Continue as a copy" : "Continue here"}</span><span class="btn" data-act="${attr(about("adoptNew", d.confirm.hash))}">New quest in ${esc(d.project)}</span><span class="btn no" data-act="${attr({ type: "adoptCancel" })}">Cancel</span></div>`;
-    els.content.appendChild(conf);
+    if (setHtml(conf, confHtml)) cardHashCache.delete(conf);
+    if (prev.nextSibling !== conf) prev.after(conf);
+    prev = conf;
     follow = true;
-  } else conf?.remove();
+  } else if (conf) {
+    lastHtml.delete(conf);
+    cardHashCache.delete(conf);
+    conf.remove();
+  }
   // A message held back because the agent's own app has this quest's conversation open (always last).
   let held = els.content.querySelector<HTMLElement>(".held");
   if (d.held) {
@@ -688,13 +774,19 @@ function renderDetail(d: DetailModel) {
       held.className = "card pending held";
     }
     const app = agentLabel(d.agent);
-    held.innerHTML = `<div class="card-h">Open in the ${esc(app)} app</div>
+    const heldHtml = `<div class="card-h">Open in the ${esc(app)} app</div>
       <div class="card-b"><i>This conversation is open in the ${esc(app)} app or a terminal, which owns writing to it. Quit it there (${esc(app)} app: tray → Quit) and press Retry to send this to the same conversation, or continue as a copy (fork), which that app won't show.</i></div>
       <pre class="card-b">${esc(d.held.text)}</pre>
       <div class="btns"><span class="btn ok" data-act="${attr(about("heldRetry", d.held.hash))}">Retry</span><span class="btn" data-act="${attr(about("heldCopy", d.held.hash))}">Continue as a copy</span><span class="btn no" data-act="${attr({ type: "heldCancel" })}">Cancel</span></div>`;
-    els.content.appendChild(held);
+    if (setHtml(held, heldHtml)) cardHashCache.delete(held);
+    if (prev.nextSibling !== held) prev.after(held);
+    prev = held;
     follow = true;
-  } else held?.remove();
+  } else if (held) {
+    lastHtml.delete(held);
+    cardHashCache.delete(held);
+    held.remove();
+  }
 }
 
 // Stream-safe: replies are blurred on the Glass; a click reveals one for a few seconds. Local
@@ -1072,7 +1164,8 @@ function onInput(ev: any) {
   if (ev.t === "click") {
     const hit = pointIn(ev.r, ev.x, ev.y)?.closest("[data-act]") as HTMLElement | null;
     if (!hit) return;
-    const raw = ev.b === "R" ? (hit.dataset.act2 ?? hit.dataset.act) : hit.dataset.act;
+    // Right-click fires only an explicit secondary action (data-act2), never falling back to primary data-act.
+    const raw = ev.b === "R" ? hit.dataset.act2 : hit.dataset.act;
     if (!raw) return;
     hit.classList.add("pressed");
     setTimeout(() => hit.classList.remove("pressed"), 160);
@@ -1098,7 +1191,13 @@ function onInput(ev: any) {
       follow = false;
       restorePlace = currentReadingPlace(); // Keep the text being read in place through expansion/recovery.
     }
-    bridge.action(act);
+    const isGrant = (GRANTS.has(act.type) || act.type === "copyReply") && act.decision !== "deny";
+    const canEchoHandle =
+      ev.b !== "R" &&
+      typeof ev.handle === "string" &&
+      ev.handle.length > 0 &&
+      (!isGrant || (!hit.closest(".card.tail-unseen") && isTopmostFivePoint(hit, hit.getBoundingClientRect())));
+    bridge.action(canEchoHandle ? { ...act, clickHandle: ev.handle } : act);
   }
 }
 

@@ -157,3 +157,151 @@ describe("approval words", () => {
     expect(unique.sub).toBe("2h ago");
   });
 });
+
+describe("F1/C3 sparse entry views and delta-only summary cache", () => {
+  it("omits explicit undefined optional keys on EntryView while preserving defined false/empty/approval/tool fields", async () => {
+    const id = await quest("alpha", "sparse");
+    hub.select(id);
+    claude.emit({ type: "delta", threadId: id, itemId: "s1", channel: "text", text: "" });
+    claude.emit({ type: "message", threadId: id, itemId: "s1", text: "Done" });
+    claude.emit({ type: "tool", threadId: id, toolId: "t1", phase: "started", name: "Bash", summary: "echo hi" });
+    claude.emit({ type: "tool", threadId: id, toolId: "t1", phase: "completed", name: "Bash", summary: "echo hi", ok: true, output: "hi" });
+    claude.emit({ type: "approval", threadId: id, requestId: "req1", kind: "command", title: "Run?", detail: "ls", canAlways: false });
+    claude.emit({ type: "approval", threadId: id, requestId: "req2", kind: "command", title: "Big?", detail: "x", cut: true, canAlways: false });
+
+    const d = buildModel(hub, { linked: true, fps: 30 }).detail;
+    expect(d.kind).toBe("thread");
+    if (d.kind !== "thread") return;
+    // Zero explicit `undefined` values on any projected entry.
+    for (const e of d.entries) {
+      for (const [k, v] of Object.entries(e)) {
+        expect(v, `key ${k} on entry ${e.id}`).not.toBeUndefined();
+      }
+    }
+    const assistant = d.entries.find((e) => e.id === "a:s1")!;
+    expect(Object.keys(assistant).sort()).toEqual(["expanded", "id", "kind", "streaming", "text"]);
+    expect(assistant.expanded).toBe(false);
+    expect(assistant.streaming).toBe(false);
+
+    const card = d.entries.find((e) => e.id === "p:req1")!;
+    expect(card).toMatchObject({
+      kind: "approval",
+      title: "Run?",
+      approval: "pending",
+      canAlways: false,
+      requestId: "req1",
+      expanded: false,
+    });
+    expect("cut" in card).toBe(false);
+    expect("options" in card).toBe(false);
+    expect("refused" in card).toBe(false);
+    const cutCard = d.entries.find((e) => e.id === "p:req2")!;
+    expect(cutCard.cut).toBe(true);
+  });
+
+  it("distinguishes append-only delta from deltaNew and matches uncached buildModel across streams, corrections, privacy, pending slices, and archive", async () => {
+    const { extractVolatileMetrics, structuralStatusSignature } = await import("../src/main/status-split");
+    const reasons: string[] = [];
+    hub.on((why) => reasons.push(why));
+
+    const q1 = await quest("alpha", "stream-one");
+    const q2 = await quest("middle", "stream-two");
+    hub.select(q1);
+
+    const cache = { structuralSeq: -1, anyPending: false, attention: [] as any[] };
+    const stripSeq = (m: ReturnType<typeof buildModel>) => {
+      const { seq: _s, ...rest } = m;
+      return rest;
+    };
+    const assertEquivalent = (label: string) => {
+      const cached = buildModel(hub, { linked: true, fps: 30 }, cache);
+      const fresh = buildModel(hub, { linked: true, fps: 30 });
+      expect(stripSeq(cached), label).toEqual(stripSeq(fresh));
+    };
+
+    // Initial non-delta baseline populates cache.
+    assertEquivalent("baseline");
+    const seqBeforeStream = hub.structuralSeq;
+
+    // First delta creates streaming entry -> emits "deltaNew" and bumps structuralSeq.
+    claude.emit({ type: "delta", threadId: q1, itemId: "m1", channel: "reasoning", text: "think" });
+    expect(reasons.at(-1)).toBe("deltaNew");
+    expect(hub.structuralSeq).toBe(seqBeforeStream + 1);
+    assertEquivalent("after first reasoning delta");
+
+    // Subsequent append to existing streaming entry -> emits "delta", structuralSeq unchanged -> cache hit.
+    const seqSteady = hub.structuralSeq;
+    claude.emit({ type: "delta", threadId: q1, itemId: "m1", channel: "reasoning", text: "ing..." });
+    expect(reasons.at(-1)).toBe("delta");
+    expect(hub.structuralSeq).toBe(seqSteady);
+    assertEquivalent("after append reasoning delta");
+
+    // Concurrent stream on q2: first delta bumps structuralSeq, second append reuses cache.
+    claude.emit({ type: "delta", threadId: q2, itemId: "m2", channel: "text", text: "Hi" });
+    expect(reasons.at(-1)).toBe("deltaNew");
+    assertEquivalent("after q2 deltaNew");
+    const seqQ2 = hub.structuralSeq;
+    claude.emit({ type: "delta", threadId: q2, itemId: "m2", channel: "text", text: " there" });
+    expect(reasons.at(-1)).toBe("delta");
+    expect(hub.structuralSeq).toBe(seqQ2);
+    assertEquivalent("after q2 append delta");
+
+    // Final message (drops reasoning stream) + same-ID final correction invalidate cache.
+    claude.emit({ type: "message", threadId: q1, itemId: "m1", text: "First answer" });
+    assertEquivalent("after q1 message");
+    claude.emit({ type: "message", threadId: q1, itemId: "m1", text: "Corrected answer" });
+    assertEquivalent("after same-ID correction");
+
+    // Pending approval pushed behind 160 newer entries stays aligned with cached summary.
+    claude.emit({ type: "approval", threadId: q1, requestId: "old-req", kind: "command", title: "Old approval", detail: "git status", canAlways: false });
+    const t1 = hub.threads.get(q1)!;
+    for (let i = 0; i < 160; i++) t1.entries.push({ id: `fill:${i}`, kind: "assistant", text: `line ${i}`, at: i });
+    hub.changed("test");
+    assertEquivalent("pending outside 150-entry slice");
+
+    // Private mode toggle must never corrupt cached raw attention items.
+    cfg.privateMode = true;
+    hub.changed("config");
+    assertEquivalent("private mode on");
+    cfg.privateMode = false;
+    hub.changed("config");
+    assertEquivalent("private mode off");
+
+    // Archiving q2 invalidates summary cleanly.
+    hub.archive(q2);
+    assertEquivalent("after archive");
+
+    // F7: structuralStatusSignature ignores volatile capture counters & lastMsgAgo, while detecting
+    // linked/capture.error/doctor/request changes (including text/full/cut/incomplete/canAlways).
+    const baseSnap = {
+      linked: true,
+      lastMsgAgo: 100,
+      capture: { fps: 30, frameW: 1920, frameH: 1080, decoded: 10, crc: 0, missed: 0, msgs: 5, lock: { x: 1, y: 2, pitch: 4 }, error: "", mode: "window", extra: "ignored" },
+      doctor: { step: "linked", level: "ok", text: "Linked" },
+      requests: [{ thread: q1, requestId: "old-req", title: "Old approval", text: "git status", full: "git status", cut: false, canAlways: false }],
+    };
+    const volatileChanged = {
+      ...baseSnap,
+      lastMsgAgo: 9900,
+      capture: { ...baseSnap.capture, fps: 12, decoded: 999, crc: 3, missed: 1, msgs: 88, lock: { x: 2, y: 3, pitch: 4.5 } },
+    };
+    expect(structuralStatusSignature(volatileChanged)).toBe(structuralStatusSignature(baseSnap));
+    expect(extractVolatileMetrics(volatileChanged)).toEqual({
+      capture: { fps: 12, frameW: 1920, frameH: 1080, decoded: 999, crc: 3, missed: 1, msgs: 88, lock: { x: 2, y: 3, pitch: 4.5 } },
+      lastMsgAgo: 9900,
+    });
+    expect("extra" in extractVolatileMetrics(volatileChanged).capture).toBe(false);
+    expect("error" in extractVolatileMetrics(volatileChanged).capture).toBe(false);
+
+    // Every structural transition changes the structural signature.
+    expect(structuralStatusSignature({ ...baseSnap, linked: false })).not.toBe(structuralStatusSignature(baseSnap));
+    expect(structuralStatusSignature({ ...baseSnap, capture: { ...baseSnap.capture, error: "lost" } })).not.toBe(structuralStatusSignature(baseSnap));
+    expect(structuralStatusSignature({ ...baseSnap, doctor: { step: "search", level: "warn", text: "Searching" } })).not.toBe(structuralStatusSignature(baseSnap));
+    expect(
+      structuralStatusSignature({
+        ...baseSnap,
+        requests: [{ ...baseSnap.requests[0], full: "git status --ignored" }],
+      }),
+    ).not.toBe(structuralStatusSignature(baseSnap));
+  });
+});

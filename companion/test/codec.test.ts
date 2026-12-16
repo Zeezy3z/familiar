@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   chunkMessage,
   crc16,
+  encodeFrameBytes,
   encodeFrameCells,
   finderRgb,
+  FLAG_IDLE,
   FLAG_REPEAT,
   Frame,
   LEVELS,
@@ -24,7 +26,7 @@ function render(
   cells: ArrayLike<number>,
   cols: number,
   rows: number,
-  opts: { w?: number; h?: number; x?: number; y?: number; pitch?: number; gamma?: number; noise?: number; bg?: number; levels?: readonly number[] } = {},
+  opts: { w?: number; h?: number; x?: number; y?: number; pitch?: number; gamma?: number; noise?: number; rand?: () => number; bg?: number; levels?: readonly number[] } = {},
 ): Rgba {
   const w = opts.w ?? 400,
     h = opts.h ?? 80;
@@ -43,6 +45,7 @@ function render(
   }
   const g = opts.gamma ?? 1;
   const noise = opts.noise ?? 0;
+  const rand = opts.rand ?? Math.random;
   const L = opts.levels;
   const cellR = new Uint8Array(cols * rows);
   const cellG = new Uint8Array(cols * rows);
@@ -117,9 +120,9 @@ function render(
       if (!cover) continue;
       const o = (py * w + pxx) * 4;
       const bgWeight = 9 - cover;
-      data[o] = Math.max(0, Math.min(255, tone((a0 + bg0 * bgWeight) / 9) + (noise ? (Math.random() - 0.5) * 2 * noise : 0)));
-      data[o + 1] = Math.max(0, Math.min(255, tone((a1 + bg1 * bgWeight) / 9) + (noise ? (Math.random() - 0.5) * 2 * noise : 0)));
-      data[o + 2] = Math.max(0, Math.min(255, tone((a2 + bg2 * bgWeight) / 9) + (noise ? (Math.random() - 0.5) * 2 * noise : 0)));
+      data[o] = Math.max(0, Math.min(255, tone((a0 + bg0 * bgWeight) / 9) + (noise ? (rand() - 0.5) * 2 * noise : 0)));
+      data[o + 1] = Math.max(0, Math.min(255, tone((a1 + bg1 * bgWeight) / 9) + (noise ? (rand() - 0.5) * 2 * noise : 0)));
+      data[o + 2] = Math.max(0, Math.min(255, tone((a2 + bg2 * bgWeight) / 9) + (noise ? (rand() - 0.5) * 2 * noise : 0)));
     }
   }
   return { width: w, height: h, data };
@@ -186,48 +189,137 @@ describe("codec", () => {
     if (r.ok) expect(dec.decode(r.frame.payload)).toBe('{"t":"prompt","text":"hello familiar"}');
   });
 
-  it("survives fractional pitch, offset, gamma and noise", () => {
+  it("survives fractional pitch, offset, gamma and noise (deterministic full header+payload parity)", () => {
     const text = "x".repeat(payloadCapacity(64, 4));
     const f = frame(text);
-    for (const [pitch, gamma, x, y] of [
+    const want = encodeFrameBytes(f);
+    const cells = encodeFrameCells(f);
+    const geoms = [
       [3.6, 1.0, 17.3, 5.5],
       [4.4, 0.7, 2.2, 0.0],
       [5.0, 1.6, 100, 30],
       [3.2, 1.25, 0.5, 0.5],
-    ]) {
-      const img = render(encodeFrameCells(f), 64, 4, { pitch, gamma, x, y, noise: 6, w: 420 });
-      const dec2 = new StripDecoder(0);
-      const r = dec2.decode(img);
-      expect(r.ok, `pitch=${pitch} gamma=${gamma} reason=${!r.ok && r.reason}`).toBe(true);
-      if (r.ok) expect(r.frame.payload.length).toBe(text.length);
+    ];
+    // Deterministic seeds including historical CRC-collision counterexamples 7, 164, 170, 1557.
+    for (const seed of [1, 7, 42, 164, 170, 1557]) {
+      const rand = rng(seed);
+      for (const [pitch, gamma, x, y] of geoms) {
+        const img = render(cells, 64, 4, { pitch, gamma, x, y, noise: 6, rand, w: 420 });
+        const dec2 = new StripDecoder(0);
+        const r = dec2.decode(img);
+        expect(r.ok, `seed=${seed} pitch=${pitch} gamma=${gamma} reason=${!r.ok && r.reason}`).toBe(true);
+        if (r.ok) expect(encodeFrameBytes(r.frame), `seed=${seed} pitch=${pitch}`).toEqual(want);
+      }
     }
   });
 
   it("survives I420 chroma subsampling (live capture path) at odd and fractional offsets", () => {
     const text = "y".repeat(payloadCapacity(64, 4));
+    const f = frame(text);
+    const want = encodeFrameBytes(f);
     for (const [x, y, pitch] of [
       [1, 38, 4],
       [0.6, 37, 3.99],
       [3, 5, 4],
       [2.5, 11.5, 5],
     ]) {
-      const img = i420(render(encodeFrameCells(frame(text)), 64, 4, { pitch, x, y, w: 420, h: 80 }));
+      const img = i420(render(encodeFrameCells(f), 64, 4, { pitch, x, y, w: 420, h: 80 }));
       const r = new StripDecoder(0).decode(img);
       expect(r.ok, `x=${x} y=${y} pitch=${pitch} ${!r.ok && r.reason}`).toBe(true);
+      if (r.ok) expect(encodeFrameBytes(r.frame)).toEqual(want);
     }
   });
 
-  it("decodes under gamma, noise and I420", () => {
+  it("decodes under gamma, noise and I420 (deterministic full byte parity)", () => {
     const text = "z".repeat(payloadCapacity(64, 4));
+    const f = frame(text);
+    const want = encodeFrameBytes(f);
+    const rand = rng(99);
     for (const [gamma, x, y] of [
       [1.0, 1, 38],
       [1.25, 0, 0],
       [0.8, 3, 7],
     ]) {
-      const img = i420(render(encodeFrameCells(frame(text)), 64, 4, { pitch: 4, gamma, x, y, noise: 2, w: 420, h: 80 }));
+      const img = i420(render(encodeFrameCells(f), 64, 4, { pitch: 4, gamma, x, y, noise: 2, rand, w: 420, h: 80 }));
       const r = new StripDecoder(0).decode(img);
       expect(r.ok, `gamma=${gamma} ${!r.ok && r.reason}`).toBe(true);
+      if (r.ok) expect(encodeFrameBytes(r.frame)).toEqual(want);
     }
+  });
+
+  it("retains corroborating lock across idle->full (seed 4689) and drifted full->full (seed 8697) transitions", () => {
+    const cap = payloadCapacity(64, 4);
+    const full = frame("x".repeat(cap), { seq: 1234, msgId: 4321 });
+    const fullBytes = encodeFrameBytes(full);
+    const idle = frame("", { cols: 32, rows: 1, seq: 100, flags: FLAG_IDLE, msgId: 0, chunkIdx: 0, chunkCount: 1 });
+    const idleBytes = encodeFrameBytes(idle);
+
+    // Idle (32x1) -> full (64x4) with seed 4689 fractional noise
+    {
+      const rand = rng(4689);
+      const d = new StripDecoder(0);
+      const r1 = d.decode(render(encodeFrameCells(idle), 32, 1, { pitch: 4.4, gamma: 0.7, x: 2.2, y: 0.0, noise: 6, rand, w: 420 }), 0);
+      expect(r1.ok).toBe(true);
+      if (r1.ok) expect(encodeFrameBytes(r1.frame)).toEqual(idleBytes);
+      const r2 = d.decode(render(encodeFrameCells(full), 64, 4, { pitch: 4.4, gamma: 0.7, x: 2.2, y: 0.0, noise: 6, rand, w: 420 }), 100);
+      expect(r2.ok, !r2.ok ? r2.reason : "").toBe(true);
+      if (r2.ok) expect(encodeFrameBytes(r2.frame)).toEqual(fullBytes);
+    }
+
+    // Full -> drifted full with seed 8697 fractional noise
+    {
+      const rand = rng(8697);
+      const prev = frame("a".repeat(cap), { seq: 1233, msgId: 4320 });
+      const d = new StripDecoder(0);
+      const r1 = d.decode(render(encodeFrameCells(prev), 64, 4, { pitch: 4.35, gamma: 0.7, x: 2.0, y: 0.0, noise: 6, rand, w: 420 }), 0);
+      expect(r1.ok).toBe(true);
+      const r2 = d.decode(render(encodeFrameCells(full), 64, 4, { pitch: 4.4, gamma: 0.7, x: 2.2, y: 0.0, noise: 6, rand, w: 420 }), 100);
+      expect(r2.ok, !r2.ok ? r2.reason : "").toBe(true);
+      if (r2.ok) expect(encodeFrameBytes(r2.frame)).toEqual(fullBytes);
+    }
+  });
+
+  it("accepts genuine short/partial/empty/idle/repeat frames and isolated padding noise, while rejecting invalid padding and chunk metadata", () => {
+    const cases: Frame[] = [
+      frame("a".repeat(86), { seq: 1 }),
+      frame("partial final chunk", { seq: 2, chunkIdx: 2, chunkCount: 3 }),
+      frame("", { seq: 3 }),
+      frame("", { cols: 32, rows: 1, seq: 4, flags: FLAG_IDLE, msgId: 0 }),
+      frame("repeat payload", { seq: 5, flags: FLAG_REPEAT }),
+    ];
+    for (const f of cases) {
+      const img = render(encodeFrameCells(f), f.cols, f.rows, { pitch: 4, x: 2, y: 2, w: 420, h: 40 });
+      const r = new StripDecoder(0).decode(img);
+      expect(r.ok, `seq=${f.seq} ${!r.ok ? r.reason : ""}`).toBe(true);
+      if (r.ok) expect(encodeFrameBytes(r.frame)).toEqual(encodeFrameBytes(f));
+    }
+
+    // Genuine 86-byte frame with isolated noise in unused padding (<50% nonzero) still decodes.
+    const short86 = frame("q".repeat(86), { seq: 10 });
+    const cellsNoisyPad = encodeFrameCells(short86);
+    for (let i = 200; i < 215; i++) cellsNoisyPad[i] = 17; // 15 of ~113 unused cells nonzero
+    const rPadOk = new StripDecoder(0).decode(render(cellsNoisyPad, 64, 4, { pitch: 4, x: 2, y: 2, w: 420, h: 40 }));
+    expect(rPadOk.ok).toBe(true);
+    if (rPadOk.ok) expect(encodeFrameBytes(rPadOk.frame)).toEqual(encodeFrameBytes(short86));
+
+    // Heavily nonzero unused padding (>50% nonzero with >=8 unused symbols) is rejected.
+    const cellsBadPad = encodeFrameCells(short86);
+    for (let i = 150; i < cellsBadPad.length; i++) cellsBadPad[i] = 42;
+    const rPadBad = new StripDecoder(0).decode(render(cellsBadPad, 64, 4, { pitch: 4, x: 2, y: 2, w: 420, h: 40 }));
+    expect(rPadBad.ok).toBe(false);
+
+    // Malformed chunk metadata rejected by both decoder and Reassembler.push().
+    for (const badMeta of [{ chunkCount: 0, chunkIdx: 0 }, { chunkCount: 2, chunkIdx: 2 }, { chunkCount: 1, chunkIdx: 5 }]) {
+      const badF = frame("bad chunk", badMeta);
+      const rBad = new StripDecoder(0).decode(render(encodeFrameCells(badF), 64, 4, { pitch: 4, x: 2, y: 2, w: 420, h: 40 }));
+      expect(rBad.ok).toBe(false);
+    }
+    const got: string[] = [];
+    const ra = new Reassembler((_, p) => got.push(dec.decode(p)));
+    ra.push(frame("zero count", { chunkCount: 0, chunkIdx: 0 }));
+    ra.push(frame("oob idx", { chunkCount: 2, chunkIdx: 2 }));
+    ra.push(frame("neg idx", { chunkCount: 2, chunkIdx: -1 }));
+    expect(got).toEqual([]);
   });
 
   it("reassembles chunked messages and drops repeats", () => {
@@ -566,5 +658,104 @@ describe("decoder sweep prefilter invariants", () => {
       expect(res.ok, `pitch=${pitch} reason=${!res.ok && res.reason}`).toBe(true);
       if (res.ok) expect(dec.decode(res.frame.payload)).toBe(text);
     }
+  });
+
+  it("does not collide crop-local candidate coordinates across distinct corner views (F4)", () => {
+    // 5120x2088 frame, client 5120x2054 at 0,34; 4 equal-sized corner crops.
+    const frameBox = { width: 5120, height: 2088 };
+    const client = { x: 0, y: 34, width: 5120, height: 2054 };
+    const hints = clientCorners(frameBox, client);
+    const img = scenery(frameBox.width, frameBox.height, 13);
+    // Real strip in bottom-left corner crop at crop-local (x=0, y=cropH - 16).
+    const bl = hints[2];
+    const stripLocalX = 0;
+    const stripLocalY = bl.h - 16;
+    paste(img, render(varied, 64, 4, { pitch: 4, w: 256, h: 16 }), bl.x + stripLocalX, bl.y + stripLocalY);
+    // Stray magenta pixel in top-left corner crop at the EXACT SAME crop-local (x, y).
+    const tl = hints[0];
+    const o = ((tl.y + stripLocalY) * frameBox.width + (tl.x + stripLocalX)) * 4;
+    img.data[o] = 255;
+    img.data[o + 1] = 0;
+    img.data[o + 2] = 255;
+
+    const d = new StripDecoder({ hints, preferHintsFirst: true, budgetMs: 1000 });
+    const planned = d.plan(0, frameBox.width, frameBox.height);
+    expect(planned).toEqual(hints);
+    const r = d.decode(planned.map((b) => cut(img, b)), 0);
+    expect(r.ok, !r.ok ? r.reason : "").toBe(true);
+    expect(d.lock!.x).toBeCloseTo(bl.x + stripLocalX, 0);
+    expect(d.lock!.y).toBeCloseTo(bl.y + stripLocalY, 0);
+  });
+
+  it("plans corner-first in production mode, updates lastFull only on actual full fallback, and recovers non-corner strips on the same frame (F4)", () => {
+    const frameBox = { width: 1920, height: 1080 };
+    const hints = clientCorners(frameBox, { x: 0, y: 0, ...frameBox });
+    const whole = { x: 0, y: 0, w: frameBox.width, h: frameBox.height };
+    const empty = scenery(frameBox.width, frameBox.height, 21);
+
+    const d = new StripDecoder({ hints, preferHintsFirst: true, budgetMs: 500 });
+    // First search plans corners (never whole frame up front).
+    const b0 = d.plan(0, frameBox.width, frameBox.height);
+    expect(b0).toEqual(hints);
+    expect(d.decode(b0.map((b) => cut(empty, b)), 0).ok).toBe(false);
+    expect(d.canFallbackFull(0)).toBe(true);
+    expect(d.stats.searches).toBe(1);
+    // Run same-frame full fallback on empty image -> updates lastFull to 0 without incrementing searches.
+    expect(d.decodeFullFallback(cut(empty, whole), 0).ok).toBe(false);
+    expect(d.canFallbackFull(0)).toBe(false);
+    expect(d.stats.searches).toBe(1);
+    // Next corner search at 300ms: full fallback NOT due yet (< 2000ms).
+    const b1 = d.plan(300, frameBox.width, frameBox.height);
+    expect(b1).toEqual(hints);
+    expect(d.decode(b1.map((b) => cut(empty, b)), 300).ok).toBe(false);
+    expect(d.canFallbackFull(300)).toBe(false);
+    // At 2100ms, place strip in the middle of the frame (outside all 4 corners).
+    const mid = scenery(frameBox.width, frameBox.height, 22);
+    paste(mid, render(varied, 64, 4, { pitch: 4, w: 256, h: 16 }), 800, 500);
+    const b2 = d.plan(2100, frameBox.width, frameBox.height);
+    expect(b2).toEqual(hints);
+    expect(d.decode(b2.map((b) => cut(mid, b)), 2100).ok).toBe(false);
+    expect(d.canFallbackFull(2100)).toBe(true);
+    const r = d.decodeFullFallback(cut(mid, whole), 2100);
+    expect(r.ok, !r.ok ? r.reason : "").toBe(true);
+    expect(d.lock!.x).toBeCloseTo(800, 0);
+    expect(d.lock!.y).toBeCloseTo(500, 0);
+    expect(d.stats.searches).toBe(3);
+
+    // If a corner search succeeds before any full fallback, lastFull stays -Infinity so a later miss
+    // after lock loss is immediately eligible for full fallback.
+    const inCorner = scenery(frameBox.width, frameBox.height, 23);
+    paste(inCorner, render(varied, 64, 4, { pitch: 4, w: 256, h: 16 }), 4, 4);
+    const d2 = new StripDecoder({ hints, preferHintsFirst: true, budgetMs: 500 });
+    expect(d2.decode(d2.plan(0, frameBox.width, frameBox.height).map((b) => cut(inCorner, b)), 0).ok).toBe(true);
+    // Lose lock on empty frame at 100ms, then search at 400ms -> full fallback must be due immediately.
+    expect(d2.decode([cut(empty, d2.plan(100, frameBox.width, frameBox.height)[0])], 100).ok).toBe(false);
+    expect(d2.lock).toBeNull();
+    const bLoss = d2.plan(400, frameBox.width, frameBox.height);
+    expect(bLoss).toEqual(hints);
+    expect(d2.decode(bLoss.map((b) => cut(empty, b)), 400).ok).toBe(false);
+    expect(d2.canFallbackFull(400)).toBe(true);
+  });
+
+  it("rejects clipped strips straddling a corner crop boundary and recovers them via full fallback (F4)", () => {
+    const frameBox = { width: 1920, height: 1080 };
+    const hints = clientCorners(frameBox, { x: 0, y: 0, ...frameBox });
+    const whole = { x: 0, y: 0, w: frameBox.width, h: frameBox.height };
+    const img = scenery(frameBox.width, frameBox.height, 31);
+    // Place finder inside top-left corner crop (width ~732) near right edge so body is clipped by crop.
+    const tl = hints[0];
+    const clippedX = tl.w - 80; // finder fits inside tl, but 64*4=256px strip extends well past tl.w
+    paste(img, render(varied, 64, 4, { pitch: 4, w: 256, h: 16 }), clippedX, 10);
+
+    const d = new StripDecoder({ hints, preferHintsFirst: true, budgetMs: 500 });
+    const corners = d.plan(0, frameBox.width, frameBox.height);
+    const rCorner = d.decode(corners.map((b) => cut(img, b)), 0);
+    expect(rCorner.ok).toBe(false);
+    expect(d.lock).toBeNull();
+    expect(d.canFallbackFull(0)).toBe(true);
+    const rFull = d.decodeFullFallback(cut(img, whole), 0);
+    expect(rFull.ok, !rFull.ok ? rFull.reason : "").toBe(true);
+    expect(d.lock!.x).toBeCloseTo(clippedX, 0);
+    expect(d.lock!.y).toBeCloseTo(10, 0);
   });
 });

@@ -1,6 +1,6 @@
 // Locates and reads the Runestrip from captured RGBA pixels. Pure (no DOM / Electron) so it can be
 // unit-tested against synthetic images rendered by the reference encoder and the Lua addon code.
-import { FINDER_CELLS, Frame, frameCapacity, HEADER_BYTES, parseFrameBytes, symbolsToBytes } from "./codec";
+import { CRC_BYTES, encodeFrameBytes, FINDER_CELLS, Frame, frameCapacity, HEADER_BYTES, parseFrameBytes, symbolsToBytes } from "./codec";
 
 /** Largest strip the addon draws, in cells: the capture reads (and the screen gate guards) this box. */
 export const MAX_COLS = 128;
@@ -46,7 +46,7 @@ const FULL_EDGE = 0.5;
  * "notfound" (a search found no strip), "searching" (between searches), and the frame parser's
  * ("magic", "crc", ...). `levels` carries the measured ramp (per channel) with "ramp". */
 export type DecodeResult =
-  | { ok: true; frame: Frame; lock: StripLock }
+  | { ok: true; frame: Frame; lock: StripLock; corroborating?: StripLock }
   | { ok: false; reason: string; lock?: StripLock; levels?: number[][] };
 
 type Rgb = [number, number, number];
@@ -334,6 +334,23 @@ function sweep(img: Rgba, x: number, y: number, run: number): StripLock | null {
   return ramp;
 }
 
+/** Structural validation applied after both initial and refined classifications: rejects
+ * mismatched/unsupported dimensions, invalid chunk indices, and heavily nonzero unused padding
+ * (both encoders zero-pad unused symbols). */
+function validateCandidate(frame: Frame, syms: Uint8Array, readCols: number, readRows: number): string | null {
+  if (frame.cols !== readCols || frame.rows !== readRows) return "geom";
+  if (frame.cols < 16 || frame.cols > MAX_COLS || frame.rows < 1 || frame.rows > MAX_ROWS) return "dims";
+  if (frame.chunkCount < 1 || frame.chunkIdx >= frame.chunkCount) return "chunk";
+  const used = Math.ceil(((HEADER_BYTES + frame.payload.length + CRC_BYTES) * 8) / 6);
+  const unused = syms.length - used;
+  if (unused >= 8) {
+    let nonzero = 0;
+    for (let i = used; i < syms.length; i++) if (syms[i] !== 0) nonzero++;
+    if (nonzero * 2 > unused) return "pad";
+  }
+  return null;
+}
+
 /** Decode one frame at a known lock. Symbols are read against the ramp measured in this frame
  * (finder cells 2..5), so monotonic gain, lift and gamma curves are absorbed. */
 function decodeAt(img: Rgba, lock: StripLock): DecodeResult {
@@ -346,19 +363,34 @@ function decodeAt(img: Rgba, lock: StripLock): DecodeResult {
   const head = symbolsToBytes(classify(readCells(img, lock, 4096, 1, 4), mid), 3); // MAGIC, VERSION, cols
   if (head[0] !== 0x46) return { ok: false, reason: "magic", lock };
   const cols = head[2];
-  if (cols < 16) return { ok: false, reason: "cols", lock };
+  if (cols < 16 || cols > MAX_COLS) return { ok: false, reason: "cols", lock };
   const head2 = symbolsToBytes(classify(readCells(img, lock, cols, 1, 8), mid), 6);
   const rows = head2[3];
-  if (rows < 1 || rows > 16) return { ok: false, reason: "rows", lock };
+  if (rows < 1 || rows > MAX_ROWS) return { ok: false, reason: "rows", lock };
+  // Never treat a strip clipped by a crop boundary as a complete candidate.
+  if (lock.x < -2 || lock.y < -2 || lock.x + cols * lock.pitch > img.width + 2 || lock.y + rows * lock.pitch > img.height + 2) {
+    return { ok: false, reason: "clipped", lock };
+  }
   const cap = frameCapacity(cols, rows);
-  if (cap < HEADER_BYTES + 2) return { ok: false, reason: "cap", lock };
+  if (cap < HEADER_BYTES + CRC_BYTES) return { ok: false, reason: "cap", lock };
   const raw = readCells(img, lock, cols, rows, cols * rows - FINDER_CELLS);
-  const syms = classify(raw, midpoints(levels));
+  const syms = classify(raw, mid);
   let parsed = parseFrameBytes(symbolsToBytes(syms, cap));
+  let bad = parsed.ok ? validateCandidate(parsed.frame, syms, cols, rows) : parsed.reason;
   // One second reading with thresholds placed from this frame's own cells (never bit flipping:
   // the CRC stays the only judge, and it is asked once more at most).
-  if (!parsed.ok) parsed = parseFrameBytes(symbolsToBytes(classify(raw, refine(raw, syms, levels)), cap));
-  if (!parsed.ok) return { ok: false, reason: parsed.reason, lock };
+  if (bad) {
+    const refined = classify(raw, refine(raw, syms, levels));
+    const parsed2 = parseFrameBytes(symbolsToBytes(refined, cap));
+    const bad2 = parsed2.ok ? validateCandidate(parsed2.frame, refined, cols, rows) : parsed2.reason;
+    if (!bad2 && parsed2.ok) {
+      parsed = parsed2;
+      bad = null;
+    } else if (parsed2.ok && bad2) {
+      bad = bad2;
+    }
+  }
+  if (bad || !parsed.ok) return { ok: false, reason: bad ?? "crc", lock };
   return { ok: true, frame: parsed.frame, lock };
 }
 
@@ -410,13 +442,60 @@ function refine(raw: Float32Array, syms: Uint8Array, levels: number[][]): number
   });
 }
 
+/** Signature of which horizontal pixels each column averages/samples. Two locks with the same
+ * signature read identical horizontal columns and cannot independently corroborate each other. */
+function horizPattern(width: number, lock: StripLock, cols: number): string {
+  const a = lock.pitch / 2 - (lock.edge ?? EDGE);
+  let out = "";
+  for (let col = 0; col < cols; col++) {
+    const cx = lock.x + (col + 0.5) * lock.pitch;
+    if (a >= 0.5) {
+      const x0 = Math.max(0, Math.ceil(cx - a - 0.5));
+      const x1 = Math.min(width - 1, Math.floor(cx + a - 0.5));
+      if (x1 >= x0) {
+        out += `${x0}-${x1},`;
+        continue;
+      }
+    }
+    const xi = Math.min(width - 1, Math.max(0, Math.floor(cx)));
+    out += `${xi},`;
+  }
+  return out;
+}
+
+function frameBytesKey(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+  return out;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function lockInsideBox(cand: StripLock, box: Box, cols: number, rows: number): boolean {
+  return (
+    cand.x >= box.x &&
+    cand.y >= box.y &&
+    cand.x + cols * cand.pitch <= box.x + box.w &&
+    cand.y + rows * cand.pitch <= box.y + box.h
+  );
+}
+
+const MAX_ACQUIRE_VOTES = 8;
+const PROBE_EDGES = [EDGE, FULL_EDGE, 1.0, 0.75, 1.5, 1.75, 0.25];
+const PROBE_DP = [0, -0.01, 0.01, -0.02, 0.02, -0.04, 0.04];
+const PROBE_DO = [0, -0.25, 0.25, -0.5, 0.5];
+
 /**
- * CRC-guided refinement. The finder only spans 8 cells, so a ±1px edge error becomes a large
- * pitch error across a 64-cell row. Every frame carries a CRC, so we try nearby pitches/origins
- * (integer pitch first — the addon renders pixel-perfect cells, so that is the common case) and
- * keep the first geometry that yields a valid frame, reading each cell over its inner part and,
- * failing that, nearly all of it. A failure reports the most telling reason met on the way:
- * a frame error ("crc", "magic", ...) over "ramp" over "nofinder".
+ * CRC-guided refinement with bounded multi-pattern consensus. The finder only spans 8 cells, so a
+ * ±1px edge error becomes a large pitch error across a 64-cell row, and under noise a wrong pitch
+ * can accidentally pass CRC-16. We therefore collect up to MAX_ACQUIRE_VOTES CRC+structurally
+ * valid candidates, group them by exact header+payload bytes, count distinct horizontal sampling
+ * patterns, probe nearby edges/pitch/origin for singletons, and accept only a unique winner with
+ * at least two distinct patterns (returning both corroborating locks).
  */
 export function acquire(img: Rgba, rough: StripLock): DecodeResult {
   const pitches: number[] = [];
@@ -428,19 +507,115 @@ export function acquire(img: Rgba, rough: StripLock): DecodeResult {
   const offs = [0, -0.5, 0.5, -1, 1];
   const rank = (r: DecodeResult) => (r.ok ? 3 : r.reason === "nofinder" ? 0 : r.reason === "ramp" ? 1 : 2);
   let best: DecodeResult = { ok: false, reason: "nofinder" };
-  for (const p of pitches) {
+
+  interface Group {
+    frame: Frame;
+    bytes: Uint8Array;
+    patterns: Map<string, StripLock>;
+    firstLock: StripLock;
+  }
+  const groups = new Map<string, Group>();
+  let totalVotes = 0;
+
+  const record = (r: DecodeResult): Group | undefined => {
+    if (!r.ok) {
+      if (rank(r) > rank(best)) best = r;
+      return undefined;
+    }
+    const bytes = encodeFrameBytes(r.frame);
+    const key = frameBytesKey(bytes);
+    const pat = horizPattern(img.width, r.lock, r.frame.cols);
+    let g = groups.get(key);
+    if (!g) {
+      g = { frame: r.frame, bytes, patterns: new Map(), firstLock: r.lock };
+      groups.set(key, g);
+    }
+    if (!g.patterns.has(pat)) {
+      g.patterns.set(pat, r.lock);
+      totalVotes++;
+    }
+    return g;
+  };
+
+  outer: for (const p of pitches) {
     for (const dx of offs) {
       for (const dy of offs) {
         for (const edge of [EDGE, FULL_EDGE]) {
           const r = decodeAt(img, { x: rough.x + dx, y: rough.y + dy, pitch: p, edge });
-          if (r.ok) return r;
-          if (rank(r) > rank(best)) best = r;
-          if (r.reason === "nofinder") break;
+          record(r);
+          if (totalVotes >= MAX_ACQUIRE_VOTES) break outer;
+          if (!r.ok && r.reason === "nofinder") break;
         }
       }
     }
   }
-  return best;
+
+  // Probe nearby edges, pitch and origin for singleton candidates so a narrow noisy sweet spot
+  // still obtains independent horizontal corroboration without introducing misses.
+  if (groups.size > 0 && ![...groups.values()].some((g) => g.patterns.size >= 2)) {
+    const seeds = [...groups.values()].map((g) => g.firstLock);
+    for (const base of seeds) {
+      let corroborated = false;
+      probeLoop: for (const edge of PROBE_EDGES) {
+        for (const dp of PROBE_DP) {
+          for (const dx of PROBE_DO) {
+            for (const dy of PROBE_DO) {
+              const cand: StripLock = { x: base.x + dx, y: base.y + dy, pitch: base.pitch + dp, edge };
+              if (cand.pitch < 2.2) continue;
+              const r = decodeAt(img, cand);
+              const g = record(r);
+              if (g && g.patterns.size >= 2) {
+                corroborated = true;
+                break probeLoop;
+              }
+              if (totalVotes >= MAX_ACQUIRE_VOTES + 4) break probeLoop;
+            }
+          }
+        }
+      }
+      if (corroborated && groups.size === 1) break;
+    }
+  }
+
+  let winner: Group | undefined;
+  let winnerCount = 0;
+  let tied = false;
+  for (const g of groups.values()) {
+    const n = g.patterns.size;
+    if (n > winnerCount) {
+      winner = g;
+      winnerCount = n;
+      tied = false;
+    } else if (n === winnerCount && n > 0) {
+      tied = true;
+    }
+  }
+  if (!winner || tied || winnerCount < 2) {
+    return best.reason !== "nofinder" ? best : { ok: false, reason: groups.size ? "crc" : "nofinder" };
+  }
+
+  const locks = [...winner.patterns.values()];
+  // Choose a primary + corroborating lock pair where the corroborating pattern stays inside
+  // lockBox(primary) so locked region reads and screen-capture gating cover both patterns.
+  let primary = locks[0];
+  let corroborating = locks[1];
+  let bestDist = Infinity;
+  for (let i = 0; i < locks.length; i++) {
+    const a = locks[i];
+    const box = lockBox(a);
+    for (let j = 0; j < locks.length; j++) {
+      if (i === j) continue;
+      const b = locks[j];
+      if (!lockInsideBox(b, box, winner.frame.cols, winner.frame.rows)) continue;
+      const dist = Math.abs(a.pitch - b.pitch) * 100 + Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+      if (dist < bestDist) {
+        bestDist = dist;
+        primary = a;
+        corroborating = b;
+      }
+    }
+  }
+  return { ok: true, frame: winner.frame, lock: primary, corroborating };
 }
 
 const intersect = (a: Box, b: Box): Box | null => {
@@ -468,6 +643,9 @@ export interface DecoderOptions {
   budgetMs?: number;
   /** Where the strip usually sits (frame px), searched before anything else: the client corners. */
   hints?: Box[];
+  /** Window-capture production profile: always plan corner hints first and let capture.ts fall
+   * back to a whole-frame read on the same VideoFrame only if corners miss when full search is due. */
+  preferHintsFirst?: boolean;
 }
 
 /**
@@ -479,13 +657,20 @@ export class StripDecoder {
   lock: StripLock | null = null;
   hints: Box[];
   stats = { frames: 0, ok: 0, crc: 0, lost: 0, searches: 0 };
+  private backupLock: StripLock | null = null;
+  private lastFrameBytes: Uint8Array | null = null;
+  private lastCols = 0;
+  private lastRows = 0;
   private lastSearch = -Infinity;
   private lastFull = -Infinity;
-  private crcStreak = 0;
+  private lastSearchRan = false;
+  private lastSearchDeadline = 0;
+  private lastSearchMiss: (DecodeResult & { ok: false }) | null = null;
   private resumeRow = 0;
   private searchEveryMs: number;
   private fullEveryMs: number;
   private budgetMs: number;
+  private preferHintsFirst: boolean;
 
   constructor(opts: DecoderOptions | number = {}) {
     const o = typeof opts === "number" ? { searchEveryMs: opts } : opts;
@@ -493,15 +678,35 @@ export class StripDecoder {
     this.fullEveryMs = o.fullEveryMs ?? 2000;
     this.budgetMs = o.budgetMs ?? 40;
     this.hints = o.hints ?? [];
+    this.preferHintsFirst = !!o.preferHintsFirst;
+  }
+
+  private acceptLocked(r: DecodeResult & { ok: true }, ox: number, oy: number): DecodeResult {
+    this.stats.ok++;
+    this.lock = { ...r.lock, x: r.lock.x + ox, y: r.lock.y + oy };
+    if (r.corroborating) this.backupLock = { ...r.corroborating, x: r.corroborating.x + ox, y: r.corroborating.y + oy };
+    this.lastFrameBytes = encodeFrameBytes(r.frame);
+    this.lastCols = r.frame.cols;
+    this.lastRows = r.frame.rows;
+    return { ok: true, frame: r.frame, lock: this.lock };
+  }
+
+  /** True when preferHintsFirst is enabled and a whole-frame fallback is due on this acquisition. */
+  canFallbackFull(now: number): boolean {
+    return this.preferHintsFirst && !this.lock && this.lastSearchRan && now - this.lastFull >= this.fullEveryMs;
   }
 
   /** The boxes (frame px) to read from the next frame: around the lock; while unlocked the hint
-   * regions every `searchEveryMs` and the whole frame every `fullEveryMs`; none in between. */
+   * regions every `searchEveryMs` and the whole frame every `fullEveryMs` (or hints first with
+   * same-frame fallback when `preferHintsFirst` is set); none in between. */
   plan(now: number, width: number, height: number): Box[] {
     const frame = { x: 0, y: 0, w: width, h: height };
     if (this.lock) return [intersect(lockBox(this.lock), frame)].filter((b): b is Box => !!b);
     if (now - this.lastSearch < this.searchEveryMs) return [];
     const hints = this.hints.map((h) => intersect(h, frame)).filter((b): b is Box => !!b);
+    if (this.preferHintsFirst && hints.length) {
+      return hints;
+    }
     if (!hints.length || now - this.lastFull >= this.fullEveryMs) {
       this.lastFull = now;
       return [frame];
@@ -516,48 +721,106 @@ export class StripDecoder {
       const v = list[0];
       const ox = v.ox ?? 0, oy = v.oy ?? 0;
       const local = { ...this.lock, x: this.lock.x - ox, y: this.lock.y - oy };
+      const localBackup = this.backupLock ? { ...this.backupLock, x: this.backupLock.x - ox, y: this.backupLock.y - oy } : null;
       let r = decodeAt(v, local);
-      // A collapsed ramp keeps the lock (it reads again once HDR or the filter is off); any other
-      // miss counts toward re-acquiring.
-      if (!r.ok && r.reason !== "nofinder" && r.reason !== "ramp") {
-        if (r.reason === "crc") this.stats.crc++;
-        // Geometry drifted (e.g. strip grew from idle to full width): refine around the lock.
-        if (++this.crcStreak >= 3) {
-          this.crcStreak = 0;
-          r = acquire(v, local);
+      if (r.ok) {
+        const bytes = encodeFrameBytes(r.frame);
+        const sameAsLast = !!this.lastFrameBytes && bytesEqual(bytes, this.lastFrameBytes);
+        const geomChanged = r.frame.cols !== this.lastCols || r.frame.rows !== this.lastRows;
+        // Fast-path identical repeated frames with primary lock; verify changed frames or geometry
+        // transitions (e.g. idle -> full) against the retained second sampling pattern and reacquire
+        // on disagreement or geometry change.
+        if (sameAsLast && !geomChanged) {
+          this.stats.ok++;
+          return { ok: true, frame: r.frame, lock: this.lock };
+        }
+        let corroborated = false;
+        if (!geomChanged && localBackup) {
+          const r2 = decodeAt(v, localBackup);
+          if (r2.ok && bytesEqual(bytes, encodeFrameBytes(r2.frame))) corroborated = true;
+        }
+        if (corroborated) {
+          return this.acceptLocked(r, ox, oy);
+        }
+        // Geometry changed (e.g. 32x1 idle -> 64x4 full) or patterns disagreed: reacquire with consensus.
+        const re = acquire(v, local);
+        if (re.ok) return this.acceptLocked(re, ox, oy);
+        r = re;
+      }
+      // A collapsed ramp keeps the lock (it reads again once HDR or the filter is off).
+      if (r.reason === "ramp") return { ...r, lock: this.lock };
+      // When the primary misses and the retained second pattern succeeds, reacquire before accepting.
+      if (localBackup) {
+        const b = decodeAt(v, localBackup);
+        if (b.ok) {
+          const re = acquire(v, localBackup);
+          if (re.ok) return this.acceptLocked(re, ox, oy);
+          r = re;
+        } else if (b.reason === "ramp") {
+          return { ...b, lock: this.lock };
         }
       }
-      if (r.ok) {
-        this.crcStreak = 0;
-        this.stats.ok++;
-        this.lock = { ...r.lock, x: r.lock.x + ox, y: r.lock.y + oy };
+      if (r.reason !== "nofinder") {
+        if (r.reason === "crc") this.stats.crc++;
+        const re = acquire(v, local);
+        if (re.ok) return this.acceptLocked(re, ox, oy);
+        if (re.reason === "ramp") return { ...re, lock: this.lock };
         return { ...r, lock: this.lock };
       }
-      if (r.reason !== "nofinder") return { ...r, lock: this.lock };
       this.lock = null;
-      this.crcStreak = 0;
+      this.backupLock = null;
+      this.lastFrameBytes = null;
+      this.lastCols = 0;
+      this.lastRows = 0;
       this.stats.lost++;
     }
-    if (now - this.lastSearch < this.searchEveryMs) return { ok: false, reason: "searching" };
+    if (now - this.lastSearch < this.searchEveryMs) {
+      this.lastSearchRan = false;
+      return { ok: false, reason: "searching" };
+    }
     this.lastSearch = now;
-    return this.search(list);
+    this.lastSearchRan = true;
+    this.stats.searches++;
+    const s = newSearch(this.budgetMs);
+    this.lastSearchDeadline = s.deadline;
+    const res = this.search(list, s);
+    this.lastSearchMiss = res.ok ? null : res;
+    return res;
+  }
+
+  /** Same-frame whole-frame continuation for corner-first acquisition (`preferHintsFirst`).
+   * Continues the active acquisition within the same search budget and search count, and updates
+   * `lastFull` only when this whole-frame read actually occurs. */
+  decodeFullFallback(fullView: View, now = Date.now()): DecodeResult {
+    this.lastFull = now;
+    this.lastSearchRan = false;
+    const s: Search = { deadline: this.lastSearchDeadline || performance.now() + this.budgetMs, tried: new Set(), stopRow: -1 };
+    const r = this.search([fullView], s, true);
+    if (r.ok) return r;
+    if (this.lastSearchMiss?.reason === "ramp" && r.reason !== "ramp") return this.lastSearchMiss;
+    return r;
   }
 
   /** Hint regions first, then each whole view, within one time budget. Only a CRC-verified frame
-   * locks: a finder look-alike in the scenery never does. */
-  private search(views: View[]): DecodeResult {
-    this.stats.searches++;
-    const s = newSearch(this.budgetMs);
+   * locks: a finder look-alike in the scenery never does. Candidate deduplication is scoped per
+   * view so distinct corner crops cannot suppress each other at identical crop-local coordinates. */
+  private search(views: View[], s: Search, wholeOnly = false): DecodeResult {
     let miss: DecodeResult & { ok: false } = { ok: false, reason: "notfound" };
-    // Each search starts at the next hint, so a busy corner cannot use up every budget.
+    // Rotate both view traversal and hint order across searches so a busy corner cannot starve others.
+    const vk = views.length > 1 ? (this.stats.searches - 1) % views.length : 0;
+    const orderedViews = vk ? [...views.slice(vk), ...views.slice(0, vk)] : views;
     const k = (this.stats.searches - 1) % Math.max(1, this.hints.length);
     const hints = [...this.hints.slice(k), ...this.hints.slice(0, k)];
-    for (const v of views) {
+    for (const v of orderedViews) {
+      // Fresh tried set per view (view-local coordinates); shared across regions inside this view.
+      s.tried = new Set();
       const ox = v.ox ?? 0, oy = v.oy ?? 0;
       const whole = { x: ox, y: oy, w: v.width, h: v.height };
-      const regions = hints.map((h) => intersect(h, whole)).filter((b): b is Box => !!b);
-      const covered = regions.some((h) => h.x <= whole.x && h.y <= whole.y && h.x + h.w >= whole.x + whole.w && h.y + h.h >= whole.y + whole.h);
-      if (!covered) regions.push(whole);
+      const regions = wholeOnly ? [whole] : hints.map((h) => intersect(h, whole)).filter((b): b is Box => !!b);
+      if (!wholeOnly) {
+        const covered = regions.some((h) => h.x <= whole.x && h.y <= whole.y && h.x + h.w >= whole.x + whole.w && h.y + h.h >= whole.y + whole.h);
+        if (!covered) regions.push(whole);
+      }
       for (const g of regions) {
         // A whole-view scan starts where the last one ran out of time, so the budget never
         // leaves the same part of the frame unsearched.
@@ -565,10 +828,8 @@ export class StripDecoder {
         for (const rough of finders(v, { x: g.x - ox, y: g.y - oy, w: g.w, h: g.h }, s, own ? this.resumeRow - oy : 0)) {
           const r = acquire(v, rough);
           if (r.ok) {
-            this.lock = { ...r.lock, x: r.lock.x + ox, y: r.lock.y + oy };
-            this.stats.ok++;
             if (own) this.resumeRow = 0;
-            return { ...r, lock: this.lock };
+            return this.acceptLocked(r, ox, oy);
           }
           // Report a collapsed ramp over any other miss: it is the one the player can fix.
           if (miss.reason === "notfound" || r.reason === "ramp") miss = { ok: false, reason: r.reason, levels: r.levels };

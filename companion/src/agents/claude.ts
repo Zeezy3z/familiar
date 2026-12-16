@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { killProcessTree, type ProcessSupervisor } from "../main/job-object";
 import { claudeExecutable, claudeNotDownloaded, claudeSdkSpecifier } from "./claude-download";
-import { readDesktopSessions, readLiveSessions } from "./claude-desktop";
+import { readDesktopSessionsAsync, readLiveSessions, readLiveSessionsAsync } from "./claude-desktop";
 import {
   AgentBackend,
   AgentEvent,
@@ -264,9 +264,11 @@ export class ClaudeBackend implements AgentBackend {
     const sdk = await loadSdk();
     // includeProgrammatic:false drops SDK/headless runs (scripts, pipelines, Familiar's own quests),
     // the same set the terminal's /resume hides.
-    const list = await sdk.listSessions({ ...(q.cwd ? { dir: q.cwd } : {}), limit: q.limit ?? 60, includeProgrammatic: false });
-    const desktop = readDesktopSessions();
-    const live = readLiveSessions();
+    const [list, desktop, live] = await Promise.all([
+      sdk.listSessions({ ...(q.cwd ? { dir: q.cwd } : {}), limit: q.limit ?? 60, includeProgrammatic: false }),
+      readDesktopSessionsAsync(),
+      readLiveSessionsAsync(),
+    ]);
     return list.map((s: any): ThreadInfo => {
       const d = desktop.get(s.sessionId);
       return {
