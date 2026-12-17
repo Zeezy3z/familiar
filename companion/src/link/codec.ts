@@ -198,6 +198,7 @@ export class Reassembler {
 
   push(f: Frame, now = Date.now()): void {
     if (f.flags & FLAG_IDLE) return;
+    if (!Number.isInteger(f.chunkCount) || f.chunkCount < 1 || !Number.isInteger(f.chunkIdx) || f.chunkIdx < 0 || f.chunkIdx >= f.chunkCount) return;
     let p = this.partial.get(f.msgId);
     if (!p || p.count !== f.chunkCount) {
       p = { count: f.chunkCount, parts: new Map(), at: now };
@@ -206,7 +207,12 @@ export class Reassembler {
     p.parts.set(f.chunkIdx, f.payload);
     p.at = now;
     if (p.parts.size === p.count) {
-      const total = [...p.parts.values()].reduce((n, b) => n + b.length, 0);
+      let total = 0;
+      for (let i = 0; i < p.count; i++) {
+        const part = p.parts.get(i);
+        if (!part) return;
+        total += part.length;
+      }
       const buf = new Uint8Array(total);
       let o = 0;
       for (let i = 0; i < p.count; i++) {

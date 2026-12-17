@@ -147,12 +147,38 @@ export interface RenderModel {
 
 let seq = 0;
 
-export function buildModel(hub: Hub, link: { linked: boolean; fps: number }): RenderModel {
+/** Presentation-only summary cache reused exclusively across proven append-only streaming deltas
+ * (when `hub.structuralSeq` is unchanged). Never used as authority for approvals or dispatch. */
+export interface ModelSummaryCache {
+  structuralSeq: number;
+  anyPending: boolean;
+  attention: AttentionItem[];
+}
+
+export function buildModel(hub: Hub, link: { linked: boolean; fps: number }, cache?: ModelSummaryCache): RenderModel {
   const v = hub.view;
-  const threads = [...hub.threads.values()];
-  const anyPending = threads.some((t) => t.status === "approval");
   const sel = hub.selectedThread();
-  const attention = attentionItems(hub);
+  let anyPending: boolean;
+  let attention: AttentionItem[];
+  if (cache && cache.structuralSeq === hub.structuralSeq) {
+    anyPending = cache.anyPending;
+    attention = [...cache.attention];
+  } else {
+    anyPending = false;
+    for (const t of hub.threads.values()) {
+      if (t.status === "approval") {
+        anyPending = true;
+        break;
+      }
+    }
+    attention = attentionItems(hub);
+    if (cache) {
+      cache.structuralSeq = hub.structuralSeq;
+      cache.anyPending = anyPending;
+      cache.attention = attention;
+      attention = [...attention];
+    }
+  }
   const m: RenderModel = {
     storage: hub.storage,
     quiet: !!hub.cfg().quiet,
@@ -247,6 +273,8 @@ export const ROWS_PER_ZONE = 5;
 // hit-tested by position and a right-click archives; what needs you is a glyph on the zone and the row.
 // Inside a zone the newest is on top: your quests by when they started (a reply never moves a row), then
 // desktop threads by their last activity. Each row says how long ago it last moved.
+const zoneCollator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+
 function questList(hub: Hub, noDesktop = false): { title: string; rows: Row[] } {
   const v = hub.view;
   type Item = { kind: "thread"; t: Thread; at: number; since: number } | { kind: "ext"; id: string; x: ExternalThread; at: number; since: number };
@@ -267,7 +295,7 @@ function questList(hub: Hub, noDesktop = false): { title: string; rows: Row[] } 
   if (!v.show.length || v.show.includes(hub.cfg().chatAgent)) zoneOf(CHATS_KEY, "Chats");
   const rows: Row[] = [];
   const byName = ([ka, a]: [string, { name: string }], [kb, b]: [string, { name: string }]) =>
-    Number(kb === CHATS_KEY) - Number(ka === CHATS_KEY) || a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }) || ka.localeCompare(kb);
+    Number(kb === CHATS_KEY) - Number(ka === CHATS_KEY) || zoneCollator.compare(a.name, b.name) || ka.localeCompare(kb);
   for (const [key, z] of [...zones.entries()].sort(byName)) {
     const collapsed = v.collapsed.has(key);
     const status = (i: Item): ThreadStatus | undefined => (i.kind === "thread" ? i.t.status : i.x.running ? "running" : undefined);
@@ -310,8 +338,25 @@ function questList(hub: Hub, noDesktop = false): { title: string; rows: Row[] } 
       );
     }
     // Rows with the same title tell apart by age; when the age reads the same too, by the time itself.
-    const twins = zoneRows.filter((r) => zoneRows.some((o) => o !== r && o.text === r.text && o.sub === r.sub));
-    for (const r of twins) r.sub = stamp(r.at);
+    const seenTwins = new Map<string, Map<string, (typeof zoneRows)[number] | null>>();
+    for (const r of zoneRows) {
+      let bySub = seenTwins.get(r.text);
+      if (!bySub) {
+        bySub = new Map();
+        seenTwins.set(r.text, bySub);
+      }
+      const subKey = r.sub ?? "";
+      const prev = bySub.get(subKey);
+      if (prev === undefined) {
+        bySub.set(subKey, r);
+      } else {
+        if (prev) {
+          prev.sub = stamp(prev.at);
+          bySub.set(subKey, null);
+        }
+        r.sub = stamp(r.at);
+      }
+    }
     for (const { at: _at, pin, ...r } of zoneRows) rows.push(pin ? { ...r, sub: `★ ${r.sub}` } : r);
     if (hidden) rows.push({ kind: "hint", key: `more:${key}`, text: `+${hidden} more`, act: { type: "zoneMore", key } });
     if (key === CHATS_KEY && !items.length) rows.push({ kind: "hint", key: "chat-hint", text: "Ask anything: + Chat or /fam ask", act: { type: "newIn", key } });
@@ -401,15 +446,14 @@ function detail(hub: Hub, linked: boolean): DetailModel {
               at: 0,
             }),
           ),
-        ).map((e) => ({
-          id: e.id,
-          kind: e.kind,
-          text: e.text,
-          name: e.name,
-          status: e.status,
-          output: hub.view.expanded.has(e.id) ? e.output : undefined,
-          expanded: hub.view.expanded.has(e.id),
-        })),
+        ).map((e) => {
+          const expanded = hub.view.expanded.has(e.id);
+          const out: EntryView = { id: e.id, kind: e.kind, text: e.text, expanded };
+          if (e.name !== undefined) out.name = e.name;
+          if (e.status !== undefined) out.status = e.status;
+          if (expanded && e.output !== undefined) out.output = e.output;
+          return out;
+        }),
         loading: history?.loading ?? false,
         historyError: history?.error ?? (!hist && !history?.loading ? "History hasn't been loaded yet." : undefined),
         historyEmpty: !!hist && !hist.length && !history?.loading && !history?.error,
@@ -443,6 +487,17 @@ function threadDetail(hub: Hub, t: Thread): DetailModel {
         .filter(Boolean)
         .join(" · ")
     : undefined;
+  const win = hub.view.window[t.id] ?? 150;
+  const sliceStart = Math.max(0, t.entries.length - win);
+  const oldestPendingIdx = t.entries.findIndex((e) => e.kind === "approval" && e.approval === "pending");
+  let windowEntries = t.entries.slice(sliceStart);
+  let hiddenBefore = sliceStart;
+  // Always project the oldest pending approval (the one hub.pendingApproval() and the Approve key
+  // target) so Glass pins the exact same card even when 150+ newer entries have arrived since.
+  if (oldestPendingIdx >= 0 && oldestPendingIdx < sliceStart) {
+    windowEntries = [t.entries[oldestPendingIdx], ...windowEntries];
+    hiddenBefore = sliceStart - 1;
+  }
   return {
     kind: "thread",
     id: t.id,
@@ -459,27 +514,33 @@ function threadDetail(hub: Hub, t: Thread): DetailModel {
     todoNote: t.todoNote,
     held: hub.view.held?.threadId === t.id ? { text: hub.view.held.text, hash: textHash(hub.view.held.text) } : undefined,
     handOff: t.nativeId && hub.backends[t.agent]?.handOff && t.status !== "running" && t.status !== "approval" ? { app: providerInfo(t.agent).label } : undefined,
-    more: t.entries.length > (hub.view.window[t.id] ?? 150),
-    entries: groupTools(hub, t.entries.slice(-(hub.view.window[t.id] ?? 150))).map((e) => ({
-      id: e.id,
-      kind: e.kind,
-      text: e.text,
-      streaming: e.streaming,
-      name: e.name,
-      status: e.status,
-      output: hub.view.expanded.has(e.id) ? e.output : undefined,
-      expanded: hub.view.expanded.has(e.id),
-      title: e.title,
-      approval: e.approval,
-      canAlways: e.canAlways,
-      options: e.options,
-      requestId: e.requestId,
-      level: e.level,
-      cut: e.cut,
-      incomplete: e.incomplete,
-      refused: e.refused && e.approval === "pending" ? refusedLine(e.refused.why, hub.cfg()) : undefined,
-    })),
+    more: hiddenBefore > 0,
+    entries: (() => {
+      const c = hub.cfg();
+      return groupTools(hub, windowEntries).map((e) => projectEntryView(e, hub.view.expanded.has(e.id), c));
+    })(),
   };
+}
+
+/** Sparse EntryView projection: omits explicit `undefined` optional fields so IPC structured clone
+ * does not serialize ~12 unused keys per entry, while preserving every defined value (`false`,
+ * `0`, `""`, approval, and tool fields). */
+function projectEntryView(e: Entry, expanded: boolean, c: Config): EntryView {
+  const out: EntryView = { id: e.id, kind: e.kind, text: e.text, expanded };
+  if (e.streaming !== undefined) out.streaming = e.streaming;
+  if (e.name !== undefined) out.name = e.name;
+  if (e.status !== undefined) out.status = e.status;
+  if (expanded && e.output !== undefined) out.output = e.output;
+  if (e.title !== undefined) out.title = e.title;
+  if (e.approval !== undefined) out.approval = e.approval;
+  if (e.canAlways !== undefined) out.canAlways = e.canAlways;
+  if (e.options !== undefined) out.options = e.options;
+  if (e.requestId !== undefined) out.requestId = e.requestId;
+  if (e.level !== undefined) out.level = e.level;
+  if (e.cut !== undefined) out.cut = e.cut;
+  if (e.incomplete !== undefined) out.incomplete = e.incomplete;
+  if (e.refused && e.approval === "pending") out.refused = refusedLine(e.refused.why, c);
+  return out;
 }
 
 /** The red line a refused card shows until the next decision (the toast says it too, but expires).
@@ -567,7 +628,7 @@ function trackerLines(hub: Hub): TrackerLine[] {
     .sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt)
     .slice(0, 8)
     .map((t) => {
-      const lastTool = [...t.entries].reverse().find((e) => e.kind === "tool");
+      const lastTool = t.entries.findLast((e) => e.kind === "tool");
       const doing = t.todos.find((x) => x.status === "in_progress");
       const done = t.todos.filter((x) => x.status === "completed").length;
       let activity =
@@ -597,7 +658,7 @@ function rank(t: Thread) {
 }
 
 function lastLine(t: Thread) {
-  const a = [...t.entries].reverse().find((e) => e.kind === "assistant");
+  const a = t.entries.findLast((e) => e.kind === "assistant");
   return a ? a.text.replace(/[#*_`>]/g, "").replace(/\s+/g, " ").trim().slice(0, 60) : "";
 }
 

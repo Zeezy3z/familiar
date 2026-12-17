@@ -115,7 +115,7 @@ export const DEFAULT_CONFIG: Config = {
   hermesBotSessions: false,
 };
 
-const appDataPath = () => path.join(process.env.APPDATA ?? path.join(process.env.USERPROFILE ?? ".", "AppData", "Roaming"), "Familiar");
+export const appDataPath = () => path.join(process.env.APPDATA ?? path.join(process.env.USERPROFILE ?? ".", "AppData", "Roaming"), "Familiar");
 
 export function appDataDir(): string {
   const dir = appDataPath();
@@ -125,18 +125,26 @@ export function appDataDir(): string {
 
 /** Write via a temp file and rename, so a crash mid-write never leaves a half-written file. */
 export function writeFileAtomic(file: string, text: string, expected?: Buffer) {
-  fs.writeFileSync(file + ".tmp", text, "utf8");
+  const tmp = file + ".tmp";
+  fs.writeFileSync(tmp, text, "utf8");
   if (expected) {
     // Recovery only: narrow the second-writer window immediately before replacing the source.
     // This is not multi-process locking or an atomic compare-and-swap.
     let same = false;
     try { same = fs.readFileSync(file).equals(expected); } catch { /* Missing/unreadable also conflicts. */ }
-    if (!same) throw Object.assign(new Error("source changed before replacement"), { code: "ESTALE" });
+    if (!same) {
+      try { fs.unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+      throw Object.assign(new Error("source changed before replacement"), { code: "ESTALE" });
+    }
   }
-  fs.renameSync(file + ".tmp", file);
+  fs.renameSync(tmp, file);
 }
 
-/** Async atomic write via temp file + rename so Electron's main thread never stalls on disk I/O.
+let asyncTmpSeq = 0;
+
+/** Async atomic write via a uniquely owned temp file + guarded synchronous commit so Electron's
+ * main thread never stalls on large temp writes and a concurrent synchronous writeFileAtomic()
+ * never shares a temp path or races with an older async rename.
  * `isCurrent`: optional guard returning false if a newer write superseded this one. */
 export async function writeFileAtomicAsync(
   file: string,
@@ -144,17 +152,32 @@ export async function writeFileAtomicAsync(
   expected?: Buffer,
   isCurrent: () => boolean = () => true,
 ): Promise<boolean> {
-  const tmp = file + ".tmp";
-  await fs.promises.writeFile(tmp, text, "utf8");
-  if (!isCurrent()) return false;
-  if (expected) {
-    let same = false;
-    try { same = (await fs.promises.readFile(file)).equals(expected); } catch { /* Missing/unreadable also conflicts. */ }
-    if (!same) throw Object.assign(new Error("source changed before replacement"), { code: "ESTALE" });
+  const tmp = `${file}.async.${process.pid}.${++asyncTmpSeq}.tmp`;
+  const cleanup = () => {
+    try { fs.unlinkSync(tmp); } catch { /* already moved or absent */ }
+  };
+  try {
+    await fs.promises.writeFile(tmp, text, "utf8");
+    // Final generation check, optional recovery source check, and rename commit run synchronously
+    // in one uninterrupted main-thread turn so no synchronous write() can interleave before rename.
+    if (!isCurrent()) {
+      cleanup();
+      return false;
+    }
+    if (expected) {
+      let same = false;
+      try { same = fs.readFileSync(file).equals(expected); } catch { /* Missing/unreadable also conflicts. */ }
+      if (!same) {
+        cleanup();
+        throw Object.assign(new Error("source changed before replacement"), { code: "ESTALE" });
+      }
+    }
+    fs.renameSync(tmp, file);
+    return true;
+  } catch (e) {
+    cleanup();
+    throw e;
   }
-  if (!isCurrent()) return false;
-  await fs.promises.rename(tmp, file);
-  return true;
 }
 
 let peekCache: { file: string; mtimeMs: number; size: number; cfg: Config } | undefined;

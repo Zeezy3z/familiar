@@ -36,12 +36,25 @@ local function newObj(kind, name, parent)
 end
 MOCK.newObj = newObj
 
+local onUpdateFrames = {}
+local onUpdateListed = {}
+
 -- Geometry: every frame sits at (__x, __y) bottom-left with its size, in its own scale.
-Methods.SetScript = function(self, s, f) self.__scripts[s] = f end
+Methods.SetScript = function(self, s, f)
+  self.__scripts[s] = f
+  if s == "OnUpdate" and f and not onUpdateListed[self] then
+    onUpdateListed[self] = true
+    onUpdateFrames[#onUpdateFrames + 1] = self
+  end
+end
 Methods.GetScript = function(self, s) return self.__scripts[s] end
 Methods.HookScript = function(self, s, f)
   local prev = self.__scripts[s]
   self.__scripts[s] = prev and function(...) prev(...); f(...) end or f
+  if s == "OnUpdate" and f and not onUpdateListed[self] then
+    onUpdateListed[self] = true
+    onUpdateFrames[#onUpdateFrames + 1] = self
+  end
 end
 Methods.RegisterEvent = function(self, e)
   MOCK.events[e] = MOCK.events[e] or {}
@@ -243,7 +256,7 @@ function MOCK.advance(seconds)
         t.f()
       end
     end
-    for _, f in ipairs(MOCK.frames) do
+    for _, f in ipairs(onUpdateFrames) do
       local u = rawget(f, "__scripts").OnUpdate
       if u and f:IsVisible() then u(f, 0.016) end
     end

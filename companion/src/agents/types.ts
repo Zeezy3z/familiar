@@ -246,3 +246,27 @@ export function approvalDetail(name: string, input: any, maxChars = 4000): strin
   }
   return truncatePreview(JSON.stringify(input, null, 2) ?? name, maxChars);
 }
+
+/** Agents' stderr is chatty (Hermes logs every plugin at INFO) and can carry config paths, MCP
+ * command lines and tokens: keep only warning/error lines, one log line per line, without colour
+ * codes, capped at 200 chars, and collapse repeats. (main.ts log() redacts what remains.) */
+export class StderrFilter {
+  private last = "";
+  private repeats = 0;
+  lines(chunk: string): string[] {
+    const out: string[] = [];
+    for (const raw of chunk.split(/\r?\n/)) {
+      const line = raw.replace(/\x1b\[[0-9;]*m/g, "").trim();
+      if (!line || /^(\S+\s+){0,3}\[?(INFO|DEBUG|TRACE)\]?\b/.test(line)) continue;
+      if (!/error|warn|fail|exception|denied|refused/i.test(line)) continue;
+      if (line === this.last) {
+        if (++this.repeats === 1) out.push("(repeating)");
+        continue;
+      }
+      this.last = line;
+      this.repeats = 0;
+      out.push(line.length > 200 ? line.slice(0, 197) + "..." : line);
+    }
+    return out;
+  }
+}

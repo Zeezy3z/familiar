@@ -18,28 +18,30 @@ local OCCLUDERS = {
 
 -- A frame we may touch: exists, isn't forbidden. Any failure (forbidden object, secret geometry)
 -- just means "not an occluder".
+local function readGlobalFrame(name)
+  local f = _G[name]
+  if type(f) ~= "table" then return nil end
+  if f.IsForbidden and f:IsForbidden() then return nil end
+  return f
+end
+
 local function usable(name)
-  local ok, f = pcall(function()
-    local f = _G[name]
-    if type(f) ~= "table" then return nil end
-    if f.IsForbidden and f:IsForbidden() then return nil end
-    return f
-  end)
+  local ok, f = pcall(readGlobalFrame, name)
   return ok and f or nil
 end
 
-local function physScale(f)
-  local _, physH = GetPhysicalScreenSize()
+local function physScale(f, physH)
+  if not physH then _, physH = GetPhysicalScreenSize() end
   return f:GetEffectiveScale() * physH / 768
 end
 
 -- {x, y, w, h} in physical px, origin top-left of the client area.
-local function prect(f)
+local function prect(f, physH)
   if not f or not f:IsVisible() then return nil end
   local l, b, w, h = f:GetRect()
   if not l then return nil end
-  local k = physScale(f)
-  local _, physH = GetPhysicalScreenSize()
+  if not physH then _, physH = GetPhysicalScreenSize() end
+  local k = physScale(f, physH)
   return { floor(l * k + 0.5), floor(physH - (b + h) * k + 0.5), floor(w * k + 0.5), floor(h * k + 0.5) }
 end
 Layout.prect = prect
@@ -48,13 +50,19 @@ local function overlaps(a, b)
   return a and b and a[1] < b[1] + b[3] and b[1] < a[1] + a[3] and a[2] < b[2] + b[4] and b[2] < a[2] + a[4]
 end
 
+local function visiblePrect(name, physH)
+  local f = readGlobalFrame(name)
+  if not f or not f:IsVisible() then return nil end
+  return prect(f, physH)
+end
+
 -- The visible frames that cover any of `guards` (rects), and their signature.
-local function occluders(guards)
+local function occluders(guards, physH)
   local occ, parts = {}, {}
   if #guards == 0 then return occ, "" end
+  if not physH then _, physH = GetPhysicalScreenSize() end
   for _, name in ipairs(OCCLUDERS) do
-    local f = usable(name)
-    local ok, r = pcall(function() return f and f:IsVisible() and prect(f) or nil end)
+    local ok, r = pcall(visiblePrect, name, physH)
     if ok and r then
       for _, g in ipairs(guards) do
         if overlaps(r, g) then
@@ -76,8 +84,8 @@ function Layout.Build()
   local msg = {
     t = "layout",
     scr = { physW, physH },
-    px = floor(physScale(UIParent) * 1000 + 0.5) / 1000,
-    fpx = ui.frame and floor(physScale(ui.frame) * 1000 + 0.5) / 1000 or nil,
+    px = floor(physScale(UIParent, physH) * 1000 + 0.5) / 1000,
+    fpx = ui.frame and floor(physScale(ui.frame, physH) * 1000 + 0.5) / 1000 or nil,
     panel = shown,
     focus = ui.focusMode and true or false, -- compact view
     combat = ns.inCombat and true or false,
@@ -85,24 +93,24 @@ function Layout.Build()
     op = ns.db.opacity ~= 100 and ns.db.opacity or nil, -- window background opacity, percent
   }
   if shown then
-    msg.win = prect(ui.frame)
-    msg.list = prect(ui.listPane.content)
-    msg.rowH = floor(ui.ROW_H * physScale(ui.listPane.content) * 100 + 0.5) / 100
-    msg.detail = prect(ui.detailPane.content)
-    msg.status = prect(ui.status)
+    msg.win = prect(ui.frame, physH)
+    msg.list = prect(ui.listPane.content, physH)
+    msg.rowH = floor(ui.ROW_H * physScale(ui.listPane.content, physH) * 100 + 0.5) / 100
+    msg.detail = prect(ui.detailPane.content, physH)
+    msg.status = prect(ui.status, physH)
     -- The button the Glass glows while a turn runs (Stop); kept short to cross the strip fast.
-    msg.keys = { stop = ui.keys.stop and prect(ui.keys.stop) }
+    msg.keys = { stop = ui.keys.stop and prect(ui.keys.stop, physH) }
   end
-  msg.tracker = ns.Tracker.IsShown() and prect(ns.Tracker.content) or nil
+  msg.tracker = ns.Tracker.IsShown() and prect(ns.Tracker.content, physH) or nil
   -- The minimap button's rect, window open or not; absent while the button is not visible. The
   -- Glass paints a mark on it only when it has a rect.
-  msg.mini = prect(ns.Minimap.button)
+  msg.mini = prect(ns.Minimap.button, physH)
   local guards = {}
   for _, r in ipairs({ msg.win or false, msg.tracker or false, msg.mini or false }) do
     if r then guards[#guards + 1] = r end
   end
   local occ
-  occ, builtSig = occluders(guards)
+  occ, builtSig = occluders(guards, physH)
   if #occ > 0 then msg.occ = occ end
   return msg
 end
@@ -114,11 +122,12 @@ end
 local checkPending = false
 function Layout.CheckOccluders()
   checkPending = false
+  local _, physH = GetPhysicalScreenSize()
   local guards = {}
-  if ns.UI.IsShown() then guards[#guards + 1] = prect(ns.UI.frame) end
-  if ns.Tracker.IsShown() then guards[#guards + 1] = prect(ns.Tracker.content) end
-  guards[#guards + 1] = prect(ns.Minimap.button)
-  local _, sig = occluders(guards)
+  if ns.UI.IsShown() then guards[#guards + 1] = prect(ns.UI.frame, physH) end
+  if ns.Tracker.IsShown() then guards[#guards + 1] = prect(ns.Tracker.content, physH) end
+  guards[#guards + 1] = prect(ns.Minimap.button, physH)
+  local _, sig = occluders(guards, physH)
   if sig ~= lastOccSig then
     lastOccSig = sig
     Layout.Send()

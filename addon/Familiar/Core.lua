@@ -133,7 +133,7 @@ function ns.SendTracked(msg)
   msg.id = ("%x%04x%x"):format(GetServerTime(), math.random(0, 0xffff), idSeq)
   if not ns.Send(msg, true) then return false end
   local box = ns.db.outbox
-  box[#box + 1] = { id = msg.id, t = msg.t, agent = msg.agent, text = msg.text, new = msg.new, ctx = msg.ctx, at = GetServerTime() }
+  box[#box + 1] = { id = msg.id, t = msg.t, agent = msg.agent, text = msg.text, new = msg.new, ctx = msg.ctx, noCtx = msg.noCtx, at = GetServerTime() }
   while #box > 20 do
     table.remove(box, 1)
     -- Reported at the next login only if something did go missing (see reconcileOutbox).
@@ -204,7 +204,7 @@ local function resend()
   local n = 0
   for _, m in ipairs(ns.db.outbox) do
     -- Same id: Familiar drops it if the first copy did arrive after all.
-    if ns.Send({ t = m.t, id = m.id, agent = m.agent, text = m.text, new = m.new, ctx = m.ctx }, true) then n = n + 1 end
+    if ns.Send({ t = m.t, id = m.id, agent = m.agent, text = m.text, new = m.new, ctx = m.ctx, noCtx = m.noCtx }, true) then n = n + 1 end
   end
   ns.Print(n > 0 and ("resent %d message%s."):format(n, n > 1 and "s" or "") or "nothing to resend.")
 end
@@ -396,7 +396,7 @@ local function ask(rest)
     ns.UI.SetFocusMode(false)
     local fresh, text = false, rest
     if lower:match("^new%s") then fresh, text = true, strtrim(rest:sub(5)) end
-    ns.UI.SendTyped({ t = "ask", text = ns.Unescape(text), new = fresh or nil, ctx = ns.GameContext() }, text, "asking...")
+    ns.UI.SendTyped({ t = "ask", text = ns.Unescape(text), new = fresh or nil, ctx = ns.GameContext(), noCtx = (not ns.db.chatContext) or nil }, text, "asking...")
   end
 end
 

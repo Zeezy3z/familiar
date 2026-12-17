@@ -15,21 +15,21 @@ import {
   HistoryEntry,
   Mode,
   StartOptions,
+  StderrFilter,
   ThreadInfo,
   TodoItem,
   approvalText,
   truncatePreview,
 } from "./types";
 import { resolveCommand } from "./which";
-import { StderrFilter } from "./acp";
 import { killProcessTree, type ProcessSupervisor } from "../main/job-object";
 
 /** The codex.exe to run, first found of: the `codexExe` override; `codex` on PATH — a winget/scoop
  * .exe as is, npm's codex.cmd shim resolved to the real binary in its package (spawn can't run a
  * .cmd without a shell); the newest one bundled with the desktop app. */
-export function findCodexExe(override?: string): string | undefined {
+export function findCodexExe(override?: string, resolve: (cmd: string) => string | null = resolveCommand): string | undefined {
   if (override && isFile(override)) return override;
-  const cli = resolveCommand("codex");
+  const cli = resolve("codex");
   if (cli && /\.exe$/i.test(cli)) return cli;
   if (cli && /\.(cmd|bat)$/i.test(cli)) {
     const real = npmCodexExe(path.dirname(cli));
@@ -344,6 +344,39 @@ export class CodexBackend implements AgentBackend {
     return fs.existsSync(path.join(codexHome(), "thread-writer-locks", `${nativeId}.lock`));
   }
 
+  /** Async snapshot of writer-lock ids for `listThreads`, avoiding N sync stat calls per refresh. */
+  private async readWriterLocksAsync(ids: string[]): Promise<Set<string>> {
+    const dir = path.join(codexHome(), "thread-writer-locks");
+    const norm = (s: string) => (process.platform === "win32" ? s.toLowerCase() : s);
+    try {
+      const names = await fs.promises.readdir(dir);
+      const locked = new Set<string>();
+      for (const n of names) if (n.endsWith(".lock")) locked.add(norm(n.slice(0, -5)));
+      return locked;
+    } catch (e: any) {
+      if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return new Set();
+      // Non-ENOENT error (e.g. directory listing blocked): fall back to bounded async per-file access checks.
+      const locked = new Set<string>();
+      let idx = 0;
+      const limit = Math.min(16, ids.length);
+      await Promise.all(
+        Array.from({ length: limit }, async () => {
+          while (idx < ids.length) {
+            const id = ids[idx++];
+            if (this.byNative.has(id)) continue;
+            try {
+              await fs.promises.access(path.join(dir, `${id}.lock`));
+              locked.add(norm(id));
+            } catch {
+              /* absent or inaccessible */
+            }
+          }
+        }),
+      );
+      return locked;
+    }
+  }
+
   async handOff(threadId: string | undefined, nativeId: string) {
     if (threadId) await this.close(threadId); // unsubscribes, so this app-server drops the lock
     return `codex://threads/${encodeURIComponent(nativeId)}`;
@@ -445,7 +478,10 @@ export class CodexBackend implements AgentBackend {
       sourceKinds: ["vscode", "cli"],
       ...(q.cwd ? { cwd: q.cwd } : {}),
     });
-    return (r?.data ?? []).map((t: any) => ({ ...threadInfo(t), open: this.heldElsewhere(t.id) }));
+    const list: any[] = r?.data ?? [];
+    const locks = await this.readWriterLocksAsync(list.map((t) => String(t.id)));
+    const norm = (s: string) => (process.platform === "win32" ? s.toLowerCase() : s);
+    return list.map((t: any) => ({ ...threadInfo(t), open: !this.byNative.has(t.id) && locks.has(norm(String(t.id))) }));
   }
 
   async readHistory(nativeId: string, _cwd?: string, limit = 12): Promise<HistoryEntry[]> {

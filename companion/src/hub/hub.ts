@@ -136,10 +136,10 @@ export interface View {
   collapsed: Set<string>;
   expanded: Set<string>; // tool and approval-preview entry ids
   /** A message waiting for the user to confirm continuing a desktop-app conversation. */
-  confirm?: { extId: string; text: string };
+  confirm?: { extId: string; text: string; ctx?: string; noCtx?: boolean };
   /** A message held back because the agent's own app has the quest's conversation open: the player
    * quits that app and retries, or continues as a copy. */
-  held?: { threadId: string; text: string; ctx?: string };
+  held?: { threadId: string; text: string; ctx?: string; noCtx?: boolean };
   /** How many of the latest entries to render per quest / desktop thread ("Load earlier" grows it). */
   window: Record<string, number>;
   /** Quest log shows only these agents (empty = all). */
@@ -399,9 +399,10 @@ export class Hub {
   /** Load state. Agent backends (the Codex app-server, the SDK) start later, in wake(), so the
    * companion idles cheaply in the tray until the game is running. */
   async start() {
-    this.projects.scanRoots();
+    const optOutCache = new Map<string, boolean>();
+    this.projects.scanRoots(optOutCache);
     this.load();
-    for (const t of this.threads.values()) if (t.kind !== "tutorial") this.projects.add(t.cwd, t.updatedAt);
+    for (const t of this.threads.values()) if (t.kind !== "tutorial") this.projects.add(t.cwd, t.updatedAt, optOutCache);
     // A Familiar Face, once, on a first run (no saved quests yet); /fam tutorial brings it back.
     const c = this.cfg();
     if (!c.tutorialSeen && this.threadStore.firstRun) {
@@ -448,41 +449,73 @@ export class Hub {
     return this.waking;
   }
 
+  private refreshGeneration = 0;
+
   /** Desktop/CLI threads worth listing. Mirrors what the agents' own apps show: not archived (when
    * followDesktopArchive), started by a person (no scheduled tasks, scripts, sub-agents, empty
    * sessions), active within externalDays - except pinned/starred and running threads, which are
    * always listed. Hidden threads never are. */
   async refreshExternal() {
+    const gen = ++this.refreshGeneration;
+    const activeBackends = Object.values(this.backends).filter((b) => b.status().ready && this.enabled(b.kind));
+    const staged = await Promise.all(
+      activeBackends.map(async (b) => {
+        let list: ThreadInfo[] = [];
+        let ok = true;
+        try {
+          list = await b.listThreads({ limit: 200 });
+        } catch (e) {
+          this.log(`[${b.kind}] listThreads: ${e}`);
+          ok = false;
+        }
+        const projects = ok && b.listProjects ? await b.listProjects().catch(() => []) : [];
+        return { kind: b.kind, ok, list, projects };
+      }),
+    );
+    // A newer refresh started while we awaited: discard stale results without mutating state.
+    if (gen !== this.refreshGeneration) return;
+
     const c = this.cfg();
     const since = Date.now() - c.externalDays * 86400_000;
     const found = new Map<string, ExternalThread>();
-    const known = new Set([...this.threads.values()].flatMap((t) => [`${t.agent}:${t.nativeId}`, `${t.agent}:${t.adoptedFrom}`]));
-    for (const b of Object.values(this.backends)) {
-      if (!b.status().ready || !this.enabled(b.kind)) continue;
-      let list: ThreadInfo[] = [];
-      try {
-        list = await b.listThreads({ limit: 200 });
-      } catch (e) {
-        this.log(`[${b.kind}] listThreads: ${e}`);
-        continue;
+    const known = new Set<string>();
+    for (const t of this.threads.values()) {
+      if (t.nativeId) known.add(`${t.agent}:${t.nativeId}`);
+      if (t.adoptedFrom) known.add(`${t.agent}:${t.adoptedFrom}`);
+    }
+    // Scan-local opt-out & path deduplication caches (never persisted across refreshes so dynamic
+    // `.nofamiliar` changes or config edits take effect on the very next scan).
+    const optOutCache = new Map<string, boolean>();
+    const resolvedPaths = new Map<string, ReturnType<ProjectRegistry["add"]>>();
+    const addProject = (rawPath: string, activity: number) => {
+      if (resolvedPaths.has(rawPath)) {
+        const hit = resolvedPaths.get(rawPath) ?? null;
+        if (hit && activity > hit.lastActivity) hit.lastActivity = activity;
+        return hit;
       }
-      for (const t of list) {
+      const proj = this.projects.add(rawPath, activity, optOutCache);
+      resolvedPaths.set(rawPath, proj);
+      return proj;
+    };
+
+    for (const s of staged) {
+      if (!s.ok) continue;
+      const b = this.backends[s.kind];
+      if (!b || !b.status().ready || !this.enabled(s.kind)) continue;
+      for (const t of s.list) {
         const ref = `${t.agent}:${t.nativeId}`;
         if ((t.cwd && isExcluded(t.cwd, c)) || known.has(ref) || this.hidden.has(ref)) continue;
         if (!t.cwd && (t.agent === "claude" || t.agent === "codex")) continue; // folder-less: Hermes desktop/bot chats
-        if ([...this.threads.values()].some((h) => h.agent === t.agent && h.nativeId === t.nativeId)) continue; // adopted meanwhile
         const reason = this.pinned.has(ref) || t.starred ? "pinned" : t.running ? "running" : t.updatedAt >= since ? "recent" : undefined;
         if (!reason) continue;
         if (reason === "recent" && t.automated) continue;
         if (t.archived && c.followDesktopArchive && reason !== "running") continue;
         // Threads without a folder (Hermes desktop/bot conversations) live in the Chats zone.
-        const proj = t.projectCwd || t.cwd ? this.projects.add(t.projectCwd ?? t.cwd, t.updatedAt) : this.projects.chats(t.updatedAt);
+        const proj = t.projectCwd || t.cwd ? addProject(t.projectCwd ?? t.cwd, t.updatedAt) : this.projects.chats(t.updatedAt);
         if (!proj) continue;
         found.set(`ext:${ref}`, { ...t, projectKey: proj.key, reason });
       }
-      if (b.listProjects) {
-        for (const p of await b.listProjects().catch(() => [])) if (!isExcluded(p.path, c)) this.projects.add(p.path, p.lastActivity ?? 0);
-      }
+      for (const p of s.projects) if (!isExcluded(p.path, c)) addProject(p.path, p.lastActivity ?? 0);
     }
     this.external = found;
     // History is only kept for desktop threads still listed.
@@ -499,10 +532,11 @@ export class Hub {
    * threads), so an added or removed folder shows in the next pick without a restart. */
   reloadProjects() {
     const fresh = new ProjectRegistry(this.cfg);
-    fresh.scanRoots();
-    for (const t of this.threads.values()) if (t.kind !== "tutorial") fresh.add(t.cwd, t.updatedAt);
+    const optOutCache = new Map<string, boolean>();
+    fresh.scanRoots(optOutCache);
+    for (const t of this.threads.values()) if (t.kind !== "tutorial") fresh.add(t.cwd, t.updatedAt, optOutCache);
     for (const x of this.external.values()) {
-      if (x.projectCwd || x.cwd) fresh.add(x.projectCwd ?? x.cwd, x.updatedAt);
+      if (x.projectCwd || x.cwd) fresh.add(x.projectCwd ?? x.cwd, x.updatedAt, optOutCache);
       else fresh.chats(x.updatedAt);
     }
     this.projects = fresh;
@@ -568,13 +602,17 @@ export class Hub {
     return () => this.listeners.delete(h);
   }
 
+  /** Monotonic counter incremented on every non-delta-append Hub change so narrow presentation
+   * caches (never approval authority) can verify structural stability. */
+  structuralSeq = 0;
   /** Change reasons that never mutate persisted threads.json state (zero idle disk writes). */
   private static readonly TRANSIENT_CHANGES = new Set([
-    "hover", "delta", "hello", "toast", "external", "projects",
+    "hover", "delta", "deltaNew", "hello", "toast", "external", "projects",
     "providers", "config", "start", "history", "draft", "confirm", "held", "ui", "storage",
   ]);
 
   changed(why: string) {
+    if (why !== "delta") this.structuralSeq++;
     for (const h of this.listeners) h(why);
     // Streaming text, 20s heartbeats, toast pruning and UI-only toggles never touch threads.json.
     if (!Hub.TRANSIENT_CHANGES.has(why)) {
@@ -649,7 +687,7 @@ export class Hub {
       mode: this.requestedModes.get(t) ?? t.mode,
       // A cut request's whole text is only needed while it can still be approved (pending requests
       // expire on the next start anyway); a quest full of large file writes must not bloat the file.
-      entries: t.entries.slice(-MAX_ENTRIES).map((e) => {
+      entries: retainEntries(t.entries, MAX_ENTRIES).map((e) => {
         if (e.output && e.output.length > 2000) e = { ...e, output: e.output.slice(-2000) };
         if (e.full !== undefined && e.approval !== "pending") e = { ...e, full: undefined };
         return e;
@@ -674,7 +712,10 @@ export class Hub {
     this.dirty = false;
     const beforeWarning = JSON.stringify(this.storage);
     const ok = await this.threadStore.writeAsync(this.storedSnapshot());
-    if (!ok) this.log("[hub] save failed: " + this.threadStore.code);
+    if (!ok) {
+      this.dirty = true;
+      this.log("[hub] save failed: " + this.threadStore.code);
+    }
     if (beforeWarning !== JSON.stringify(this.storage)) for (const h of this.listeners) h("storage");
     return ok;
   }
@@ -719,12 +760,16 @@ export class Hub {
         this.versionNotice();
         this.changed("hello");
         break;
-      case "prompt":
-        this.prompt(String(msg.text ?? ""), ctxOf(msg)).catch((e) => this.fail(e));
+      case "prompt": {
+        const noCtx = msg.noCtx === true;
+        this.prompt(String(msg.text ?? ""), noCtx ? undefined : ctxOf(msg), noCtx).catch((e) => this.fail(e));
         break;
-      case "ask":
-        this.ask(String(msg.text ?? ""), ctxOf(msg), !!msg.new).catch((e) => this.fail(e));
+      }
+      case "ask": {
+        const noCtx = msg.noCtx === true;
+        this.ask(String(msg.text ?? ""), noCtx ? undefined : ctxOf(msg), !!msg.new, noCtx).catch((e) => this.fail(e));
         break;
+      }
       case "quick":
         this.quick(this.backends[msg.agent] ? String(msg.agent) : this.agentOr(this.cfg().defaultAgent), String(msg.text ?? "")).catch((e) => this.fail(e));
         break;
@@ -890,7 +935,10 @@ export class Hub {
     if (Hub.CORROBORATED_ACTIONS.has(a.type) && !denying) {
       const card = typeof a.requestId === "string" ? this.threads.get(String(a.thread))?.entries.find((x) => x.requestId === a.requestId && x.approval === "pending") : undefined;
       if (a.type === "decide" && a.decision !== "allow") return this.toast(ALWAYS_ON_PC, "info");
-      // Approving by click is opt-in (approveByClick); the Approve key reaches decide() through key().
+      // Approving a tool/command request by clicking Approve on the Glass is opt-in (approveByClick);
+      // the Approve key reaches decide() through key(). Multiple-choice questions (answer), desktop/held
+      // continuation cards (adopt*/held*) and clipboard copy (copyReply, gated in main) are always
+      // clickable on the Glass, and every clicked grant requires a single-use physical click proof.
       if (a.type === "decide" && proof !== TRUSTED && !this.cfg().approveByClick) {
         refuse(card, "proof");
         return this.toast(approveAgain(this.cfg())
@@ -898,7 +946,8 @@ export class Hub {
           : `${NO_KEY} Approving by click can be switched on there.`, "info");
       }
       // A message card is keyed by what it shows now: a proof for text it no longer shows covers nothing.
-      if (!proofCovers(proof, actKey(TEXT_CARD_ACTS.has(a.type) ? this.textCardAct(a.type) : a))) {
+      const expectedKey = actKey(TEXT_CARD_ACTS.has(a.type) ? this.textCardAct(a.type) : a);
+      if (proof !== TRUSTED && (proof.how !== "click" || !proofCovers(proof, expectedKey))) {
         this.log(`[hub] action ${a.type} refused: ${proof.why ?? "no proof for this action"}`);
         const soon = proof.why === TOO_SOON;
         refuse(card, soon ? "fresh" : "proof");
@@ -1000,7 +1049,7 @@ export class Hub {
         if (!c) break;
         this.view.confirm = undefined;
         this.adopt(c.extId)
-          .then((t) => (t ? this.sendTo(t, c.text) : this.toast("That desktop conversation is no longer listed.", "error")))
+          .then((t) => (t ? this.sendTo(t, c.text, c.noCtx ? undefined : c.ctx, !!c.noCtx) : this.toast("That desktop conversation is no longer listed.", "error")))
           .catch((e) => this.fail(e));
         break;
       }
@@ -1019,7 +1068,7 @@ export class Hub {
           this.fail(e);
           break;
         }
-        this.sendTo(t, c.text).catch((e) => this.fail(e));
+        this.sendTo(t, c.text, c.noCtx ? undefined : c.ctx, !!c.noCtx).catch((e) => this.fail(e));
         break;
       }
       case "adoptCancel":
@@ -1047,7 +1096,7 @@ export class Hub {
         const copy = a.type === "heldCopy";
         // A copy (fork) needs a fresh open: drop Familiar's own session for this quest first.
         (copy ? b.close(t.id).then(() => void (t.fork = true)) : Promise.resolve())
-          .then(() => this.sendTo(t, h.text, h.ctx))
+          .then(() => this.sendTo(t, h.text, h.noCtx ? undefined : h.ctx, !!h.noCtx))
           .catch((e) => this.fail(e));
         break;
       }
@@ -1346,7 +1395,7 @@ export class Hub {
   }
 
   // ---- sending --------------------------------------------------------------------------------
-  async prompt(text: string, ctx?: string) {
+  async prompt(text: string, ctx?: string, noCtx = false) {
     text = text.trim();
     if (!text) return;
     if (this.view.list === "pick" && !this.view.draft) {
@@ -1385,24 +1434,24 @@ export class Hub {
       this.view.draft = undefined;
       this.view.list = "quests";
       const t = d.chat ? this.createChat(text, d.agent, d.model) : this.createThread(d.agent, d.cwd, d.mode, d.model, text);
-      await this.sendTo(t, text, ctx);
+      await this.sendTo(t, text, noCtx ? undefined : ctx, noCtx);
       return;
     }
     const sel = this.view.selected;
     if (sel?.startsWith("ext:")) {
       if (!this.external.has(sel)) return this.toast("That desktop conversation is no longer listed - pick it again or start a new quest.", "error");
       // Never continue a real desktop session silently: show a confirmation card first.
-      this.view.confirm = { extId: sel, text };
+      this.view.confirm = { extId: sel, text, ...(noCtx ? { noCtx: true } : ctx ? { ctx } : {}) };
       this.changed("confirm");
       return;
     }
     const t = this.selectedThread();
     if (!t) return this.toast("Select a quest, or start one with + Quest (or + Chat).", "info");
-    await this.sendTo(t, text, ctx);
+    await this.sendTo(t, text, noCtx ? undefined : ctx, noCtx);
   }
 
   /** "/fam ask <question>": continue the latest chat (or start one); `fresh` always starts one. */
-  async ask(text: string, ctx?: string, fresh = false) {
+  async ask(text: string, ctx?: string, fresh = false, noCtx = false) {
     text = text.trim();
     if (!text) {
       this.beginChatDraft();
@@ -1414,7 +1463,7 @@ export class Hub {
     this.view.list = "quests";
     this.view.draft = undefined;
     this.select(t.id);
-    await this.sendTo(t, text, ctx);
+    await this.sendTo(t, text, noCtx ? undefined : ctx, noCtx);
   }
 
   private beginChatDraft() {
@@ -1444,9 +1493,20 @@ export class Hub {
     }
     const n = normPath(path.join(realPath(real), rest));
     const c = this.cfg();
-    return [...c.projectRoots, ...c.projects, ...this.projects.list().map((p) => p.path)]
-      .map((b) => normPath(realPath(b)))
-      .some((b) => n === b || n.startsWith(b + "\\"));
+    const matches = (b: string) => {
+      const nb = normPath(realPath(b));
+      return n === nb || n.startsWith(nb + "\\");
+    };
+    for (const b of c.projectRoots) if (matches(b)) return true;
+    for (const b of c.projects) if (matches(b)) return true;
+    for (let d = n; d; ) {
+      const proj = this.projects.get(d);
+      if (proj && proj.key !== CHATS_KEY && matches(proj.path)) return true;
+      const slash = d.lastIndexOf("\\");
+      if (slash <= 0) break;
+      d = d.slice(0, slash);
+    }
+    return false;
   }
 
   /** The control panel sets the open quest's mode; the game never does. A quest still being
@@ -1629,13 +1689,13 @@ export class Hub {
   private chatSending = new Map<string, Promise<void>>();
 
   /** Keep context selection and submission in order even when chat prompts overlap. */
-  private async sendChat(t: Thread, text: string, check: () => void, ctx?: string) {
+  private async sendChat(t: Thread, text: string, check: () => void, ctx?: string, noCtx = false) {
     const previous = this.chatSending.get(t.id) ?? Promise.resolve();
     const sending = previous.catch(() => {}).then(async () => {
-      const quests = this.addon.quests;
+      const quests = noCtx ? undefined : this.addon.quests;
       const fresh = quests !== undefined && quests !== t.questsSent ? quests : undefined;
       check();
-      await this.backends[t.agent].send(t.id, withGameContext(text, ctx, fresh), check);
+      await this.backends[t.agent].send(t.id, noCtx ? text : withGameContext(text, ctx, fresh), check);
       // Empty is a real snapshot; unavailable/off is undefined. Failed sends must retry it.
       if (fresh !== undefined) t.questsSent = fresh;
     });
@@ -1655,14 +1715,14 @@ export class Hub {
     if (e && !(e.kind === "approval" && e.approval === "pending")) t.attentionSeen = attentionRevision(e);
   }
 
-  private async sendTo(t: Thread, text: string, ctx?: string) {
+  private async sendTo(t: Thread, text: string, ctx?: string, noCtx = false) {
     const b = this.backends[t.agent];
     const check = this.dispatchCheck(t);
     // The agent's own app has this conversation open and owns writing to it: ask (quit it and
     // Retry, or continue as a copy) instead of silently continuing a copy.
     if (!this.dispatchRefusal(t) && t.nativeId && !t.fork && b?.heldElsewhere?.(t.nativeId)) {
       if (this.view.held?.threadId === t.id) return this.toast("Choose Retry, Continue as a copy or Cancel first.", "info");
-      this.view.held = { threadId: t.id, text, ctx };
+      this.view.held = { threadId: t.id, text, ...(noCtx ? { noCtx: true } : ctx ? { ctx } : {}) };
       this.changed("held");
       return;
     }
@@ -1723,7 +1783,7 @@ export class Hub {
       }
       // Chats get the player's game context (class, level, zone) in front of the question.
       check();
-      if (t.kind === "chat") await this.sendChat(t, text, check, ctx);
+      if (t.kind === "chat") await this.sendChat(t, text, check, noCtx ? undefined : ctx, noCtx);
       else await b.send(t.id, text, check);
     } catch (e: any) {
       if (!alreadyWorking || t.status === "idle") t.status = "error";
@@ -1762,18 +1822,21 @@ export class Hub {
         break;
       case "delta": {
         const id = e.channel === "reasoning" ? `r:${e.itemId}` : `a:${e.itemId}`;
-        let entry = t.entries.find((x) => x.id === id);
+        let entry = findEntryById(t.entries, id);
+        const existingStreaming = !!entry && entry.streaming === true;
         if (!entry) {
           entry = { id, kind: e.channel === "reasoning" ? "reasoning" : "assistant", text: "", at: Date.now(), streaming: true };
           t.entries.push(entry);
         }
         entry.text += e.text;
-        this.changed("delta");
+        // Only emit "delta" when appending to an already-existing streaming entry; creating a new
+        // entry or mutating a non-streaming entry emits "deltaNew" so caches invalidate conservatively.
+        this.changed(existingStreaming ? "delta" : "deltaNew");
         return;
       }
       case "message": {
         const id = `a:${e.itemId}`;
-        const entry = t.entries.find((x) => x.id === id);
+        const entry = findEntryById(t.entries, id);
         if (entry) {
           entry.text = e.text;
           entry.streaming = false;
@@ -1784,7 +1847,7 @@ export class Hub {
       }
       case "tool": {
         const id = `t:${e.toolId}`;
-        let entry = t.entries.find((x) => x.id === id);
+        let entry = findEntryById(t.entries, id);
         if (!entry && e.phase === "completed" && !e.name) break; // result for a tool we never showed
         if (!entry) {
           entry = { id, kind: "tool", name: e.name, text: e.summary, at: Date.now(), status: "running" };
@@ -1827,7 +1890,11 @@ export class Hub {
         if (e.cut) this.alertPc();
         break;
       case "approvalResolved": {
-        const entry = t.entries.find((x) => x.requestId === e.requestId && x.approval === "pending");
+        let entry: Entry | undefined;
+        for (let i = t.entries.length - 1; i >= 0; i--) {
+          const x = t.entries[i];
+          if (x.requestId === e.requestId && x.approval === "pending") { entry = x; break; }
+        }
         if (entry && entry.approval === "pending") settle(entry, "expired");
         this.refreshStatus(t);
         break;
@@ -1883,7 +1950,7 @@ export class Hub {
         this.note(t, e.message);
         break;
     }
-    if (t.entries.length > MAX_ENTRIES * 1.5) t.entries = t.entries.slice(-MAX_ENTRIES);
+    if (t.entries.length > MAX_ENTRIES * 1.5) t.entries = retainEntries(t.entries, MAX_ENTRIES);
     this.changed(e.type);
   }
 
@@ -2078,6 +2145,20 @@ function settle(e: Entry, approval: NonNullable<Entry["approval"]>) {
  * A cut card always says why it matters most: it can only be approved on the PC. */
 function refuse(e: Entry | undefined, why: Refusal) {
   if (e?.kind === "approval" && e.approval === "pending") e.refused = { why: e.cut ? "cut" : why, at: Date.now() };
+}
+
+function findEntryById(entries: Entry[], id: string): Entry | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) if (entries[i].id === id) return entries[i];
+  return undefined;
+}
+
+/** Ordered history retention: keeps the newest `limit` entries PLUS any older pending approvals in
+ * their original chronological order (expanding beyond `limit` if needed, with no duplicates), so
+ * neither live trimming nor snapshot persistence can ever discard an undecided request. */
+export function retainEntries(entries: Entry[], limit = MAX_ENTRIES): Entry[] {
+  if (entries.length <= limit) return entries;
+  const tailStart = entries.length - limit;
+  return entries.filter((e, i) => i >= tailStart || (e.kind === "approval" && e.approval === "pending"));
 }
 
 function stripUndef(o: any) {

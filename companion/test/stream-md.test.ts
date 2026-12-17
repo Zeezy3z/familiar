@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { splitStreamingMarkdown } from "../src/overlay/stream-md";
+import { Marked } from "marked";
+import { ByteLruCache } from "../src/overlay/md-cache";
+import {
+  normalizeOpenFenceBody,
+  OpenFenceBuffer,
+  splitStreamingMarkdown,
+  StreamingMarkdownSplitter,
+} from "../src/overlay/stream-md";
 
 describe("splitStreamingMarkdown", () => {
   it("keeps a single unfinished paragraph in tail until a following block starts", () => {
@@ -13,15 +20,17 @@ describe("splitStreamingMarkdown", () => {
 
   it("never splits inside an open fenced code block (backticks or tildes)", () => {
     const openTicks = "Intro\n\n```ts\nconst a = 1;\n\nconst b = 2;";
-    expect(splitStreamingMarkdown(openTicks)).toEqual({
+    expect(splitStreamingMarkdown(openTicks)).toMatchObject({
       stable: "Intro\n\n",
       tail: "```ts\nconst a = 1;\n\nconst b = 2;",
+      openFence: { start: 7, bodyStart: 13, char: "`", len: 3 },
     });
 
     const openTildes = "Intro\n\n~~~\nline 1\n\nline 2";
-    expect(splitStreamingMarkdown(openTildes)).toEqual({
+    expect(splitStreamingMarkdown(openTildes)).toMatchObject({
       stable: "Intro\n\n",
       tail: "~~~\nline 1\n\nline 2",
+      openFence: { start: 7, bodyStart: 11, char: "~", len: 3 },
     });
   });
 
@@ -81,5 +90,132 @@ describe("splitStreamingMarkdown", () => {
     expect(end.stable).toContain("export function add");
     expect(end.stable).toContain("Second paragraph");
     expect(end.tail).toBe("Third paragraph still typing");
+  });
+
+  it("retracts stable cleanly when a late reference link definition arrives after finalized paragraphs (F2)", () => {
+    const splitter = new StreamingMarkdownSplitter();
+    const before = "See [foo] for details.\n\nSecond paragraph.\n\nThird paragraph";
+    const s1 = splitter.update(before);
+    expect(s1.stable).toBe("See [foo] for details.\n\nSecond paragraph.\n\n");
+    expect(s1.tail).toBe("Third paragraph");
+
+    // Late reference definition arrives: stable MUST retract to "" so the entire reply renders cleanly
+    // through Marked without duplicating paragraphs or leaving [foo] unresolved.
+    const after = before + "\n\n[foo]: https://example.com\n";
+    const s2 = splitter.update(after);
+    expect(s2.stable).toBe("");
+    expect(s2.tail).toBe(after);
+    expect(s2.openFence).toBeUndefined();
+
+    // A `[foo]: ...` line inside a fenced code block is literal code and must NOT trigger retraction.
+    const codeRef = "Intro\n\n```md\n[foo]: https://example.com\n```\n\nNext paragraph";
+    const s3 = splitStreamingMarkdown(codeRef);
+    expect(s3.stable).toBe("Intro\n\n```md\n[foo]: https://example.com\n```\n\n");
+    expect(s3.tail).toBe("Next paragraph");
+  });
+
+  it("incremental splitter matches stateless split across every single-character boundary including CRLF, setext, partial closing fences, and corrections (F2)", () => {
+    const samples = [
+      "Para 1\r\n\r\n```ts\r\nconst x = 1;\r\n``\r\n```notclose\r\n```\r\n\r\nPara 2\r\n---\r\n\r\n~~~sh\necho hi\n~~\n~~~",
+      "First\n\nSecond\n\n[ref]: https://example.com\n\nThird",
+      "Intro\n\n```html\n<img src=x onerror=alert(1)>\n```\n\nDone",
+      "  ```ts\n  indented()\n",
+    ];
+    for (const doc of samples) {
+      const inc = new StreamingMarkdownSplitter();
+      for (let i = 0; i <= doc.length; i++) {
+        const prefix = doc.slice(0, i);
+        expect(inc.update(prefix), `i=${i} in ${JSON.stringify(doc.slice(0, 20))}`).toEqual(splitStreamingMarkdown(prefix));
+      }
+      // Equal-length mutation and shortening reset state accurately.
+      const edited = doc.replace(/Para|First|Intro/g, "XXXX");
+      expect(inc.update(edited)).toEqual(splitStreamingMarkdown(edited));
+      const shortened = doc.slice(0, Math.floor(doc.length / 2));
+      expect(inc.update(shortened)).toEqual(splitStreamingMarkdown(shortened));
+    }
+    // Indented opening fence does not activate literal fast-path (CommonMark strips leading spaces).
+    expect(splitStreamingMarkdown("  ```ts\n  indented()\n").openFence).toBeUndefined();
+  });
+
+  it("OpenFenceBuffer matches Marked code text identically across every 1-char split (CRLF, bare CR, trailing newlines, partial closers, hostile HTML) (F2)", () => {
+    const marked = new Marked({ gfm: true, breaks: true });
+    const markedCodeText = (src: string): string => {
+      let captured = "";
+      marked.use({
+        renderer: {
+          code({ text }) {
+            captured = text;
+            return "";
+          },
+        },
+      });
+      marked.parse(src, { async: false });
+      return captured;
+    };
+
+    const cases = [
+      "```ts\nconst a = 1;\n\nconst b = 2;\n",
+      "```ts\r\nline1\r\nline2\r\n\r\n",
+      "```ts\n\r\n\r\rx\r\n",
+      "```html\n<div class=\"btn ok\" data-act=\"approve\"><b>spoof</b></div>\n``\n```notclose\n",
+      "~~~~py\ndef f():\n    return '~~~'\n~~~\n",
+    ];
+
+    for (const src of cases) {
+      const splitter = new StreamingMarkdownSplitter();
+      const buf = new OpenFenceBuffer();
+      let activeBodyStart = -1;
+      let literal = "";
+      for (let i = 1; i <= src.length; i++) {
+        const prefix = src.slice(0, i);
+        const split = splitter.update(prefix);
+        if (split.openFence) {
+          if (activeBodyStart !== split.openFence.bodyStart) {
+            activeBodyStart = split.openFence.bodyStart;
+            buf.reset(activeBodyStart);
+            literal = "";
+          }
+          literal += buf.consume(prefix);
+          expect(literal, `openFence i=${i} of ${JSON.stringify(src.slice(0, 16))}`).toBe(markedCodeText(split.tail));
+          expect(normalizeOpenFenceBody(prefix.slice(activeBodyStart))).toBe(literal);
+        } else {
+          activeBodyStart = -1;
+          literal = "";
+        }
+      }
+    }
+
+    // Partial closing fence (` `` ` -> ```` ``` ```` -> ```` ```x ````) drops out of openFence on exact closer and re-enters on invalidation.
+    const splitter = new StreamingMarkdownSplitter();
+    const sPartial = splitter.update("```js\na\n``");
+    expect(sPartial.openFence).toBeDefined();
+    expect(normalizeOpenFenceBody("```js\na\n``".slice(sPartial.openFence!.bodyStart))).toBe("a\n``");
+    const sClosed = splitter.update("```js\na\n```");
+    expect(sClosed.openFence).toBeUndefined();
+    const sReopened = splitter.update("```js\na\n```x");
+    expect(sReopened.openFence).toBeDefined();
+    expect(normalizeOpenFenceBody("```js\na\n```x".slice(sReopened.openFence!.bodyStart))).toBe("a\n```x");
+  });
+});
+
+describe("ByteLruCache", () => {
+  it("enforces entry count, byte budget, item limit, and LRU recency order", () => {
+    const cache = new ByteLruCache(20, 3, 15);
+    cache.set("k1", "aaaa"); // 6 bytes
+    cache.set("k2", "bbbb"); // 12 bytes
+    expect(cache.get("k1")).toBe("aaaa"); // k2 is now LRU
+    cache.set("k3", "cccc"); // 18 bytes, 3 entries
+    expect(cache.size).toBe(3);
+    expect(cache.totalBytes).toBe(18);
+    // Adding k4 (6 bytes -> 24 > 20) evicts k2 first
+    cache.set("k4", "dddd");
+    expect(cache.get("k2")).toBeUndefined();
+    expect(cache.get("k1")).toBe("aaaa");
+    expect(cache.get("k3")).toBe("cccc");
+    expect(cache.get("k4")).toBe("dddd");
+    // Oversized item is skipped without clearing existing entries
+    cache.set("big", "x".repeat(20));
+    expect(cache.get("big")).toBeUndefined();
+    expect(cache.get("k4")).toBe("dddd");
   });
 });

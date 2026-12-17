@@ -65,4 +65,22 @@ describe.runIf(process.platform === "win32")("findCodexExe", () => {
     const app = touch("localappdata", "OpenAI", "Codex", "bin", "abc123", "codex.exe");
     expect(findCodexExe()).toBe(app);
   });
+
+  it("createCommandResolver deduplicates PATH, respects PATHEXT order, ignores directories named like executables, and checks fresh per resolver", async () => {
+    const { createCommandResolver, resolveCommand } = await import("../src/agents/which");
+    const dup = path.join(tmp, "npm");
+    process.env.PATH = `${dup};${dup};${path.join(tmp, "missing-dir")};${path.join(tmp, "other")}`;
+    // A directory named `foo.exe` must never resolve as an executable file.
+    fs.mkdirSync(path.join(tmp, "npm", "foo.exe"), { recursive: true });
+    const realFoo = touch("other", "foo.cmd");
+    const resolve = createCommandResolver();
+    expect(resolve("foo")).toBe(realFoo);
+    expect(resolveCommand("foo")).toBe(realFoo);
+
+    // PATHEXT priority: .exe wins over .cmd in the same dir.
+    const cmdOnly = touch("npm", "toolx.cmd");
+    expect(createCommandResolver()("toolx")).toBe(cmdOnly);
+    const exeWins = touch("npm", "toolx.exe");
+    expect(createCommandResolver()("toolx")).toBe(exeWins);
+  });
 });

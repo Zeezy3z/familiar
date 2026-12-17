@@ -1,7 +1,7 @@
 // Pure kernel: matching decisions from the game to physical input on the PC (no journey reaches it
 // without Electron + koffi).
 import { describe, expect, it } from "vitest";
-import { actKey, ApprovalGate, bindingToVk, CLICK_WINDOW_MS, corroborateClick, KEY_HELD, KEY_WINDOW_MS, PressLog, proofCovers, Rect, Sample, SAMPLE_FAST_MS, SAMPLE_IDLE_MS, SAMPLE_NO_GAME_MS, SAMPLE_SLOW_MS, sampleIntervalMs, STABLE_MS, TRUSTED } from "../src/main/physical";
+import { actKey, ApprovalGate, bindingToVk, CLICK_WINDOW_MS, corroborateClick, KEY_HELD, KEY_WINDOW_MS, PressLog, proofCovers, Rect, type Release, Sample, SAMPLE_FAST_MS, SAMPLE_IDLE_MS, SAMPLE_NO_GAME_MS, SAMPLE_SLOW_MS, sampleIntervalMs, sanitizedClickForGlass, STABLE_MS, TRUSTED } from "../src/main/physical";
 
 const s = (at: number, o: Partial<Sample> = {}): Sample => ({ at, x: 0, y: 0, left: false, right: false, down: new Set(), ctrl: false, shift: false, alt: false, ...o });
 const ident = (x: number, y: number) => ({ x, y });
@@ -280,6 +280,123 @@ describe("ApprovalGate", () => {
     click(log, 1000, 1200); // on the button for CLIENT
     expect(g.proveClick(log, KEY, { ...CLIENT, x: 0, y: 0 }, 1300).ok).toBe(false);
     expect(g.proveClick(log, KEY, CLIENT, 1300).ok).toBe(true);
+  });
+
+  it("composed corroborateClick -> reserveClick -> consumeClick works end-to-end, single-use, and never falls back", () => {
+    const DETAIL: Rect = [500, 200, 1000, 600]; // client px; CLIENT is (1000,500) 2000x1000
+    const toClient = (x: number, y: number) => ({ x: x - CLIENT.x, y: y - CLIENT.y });
+    // Button is BTN = [0.5, 0.5, 0.05, 0.03] -> screen (2000..2100, 1000..1030) -> client (1000..1100, 500..530) -> detail rel (0.55, 0.525)
+    const place = (g: ApprovalGate, log: PressLog, now: number, msg: { r: string; x: number; y: number; b: "L" | "R"; [k: string]: unknown }, allowDecide = true) => {
+      let matched: { release: Release; id: number } | undefined;
+      const p = corroborateClick(log, DETAIL, { x: msg.x, y: msg.y }, now, toClient, (release, id) => {
+        matched = { release, id };
+      });
+      const handle = p.ok && matched && msg.b === "L"
+        ? g.reserveClick(log, matched.release, matched.id, CLIENT, now, { allowDecide })
+        : undefined;
+      return { proof: p, clean: sanitizedClickForGlass(msg, p.ok ? { x: p.x, y: p.y } : undefined, handle) };
+    };
+
+    // 1. Happy path: settled card, fresh pointer entry, left release -> corroborated, reserved, consumed once.
+    const g = shown();
+    const log = new PressLog();
+    click(log, STABLE_MS + 100, STABLE_MS + 300); // screen (2050, 1015) -> client (1050, 515) -> rel (0.55, 0.525)
+    const placed = place(g, log, STABLE_MS + 350, { r: "detail", x: 0.55, y: 0.525, b: "L", handle: "forged-by-addon", clickHandle: "evil" });
+    expect(placed.proof.ok).toBe(true);
+    expect(log.releases).toEqual([]); // consumed once on placement
+    expect(placed.clean.handle).toBeTypeOf("string");
+    expect(placed.clean.handle).not.toBe("forged-by-addon");
+    expect((placed.clean as any).clickHandle).toBeUndefined(); // addon-supplied correlation fields stripped
+
+    expect(g.consumeClick(log, placed.clean.handle, KEY, CLIENT, STABLE_MS + 400, { allowDecide: true })).toEqual({ ok: true, how: "click", for: [KEY] });
+    // Replay of the same handle fails even if another valid release sits in PressLog.
+    click(log, STABLE_MS + 450, STABLE_MS + 500);
+    expect(g.consumeClick(log, placed.clean.handle, KEY, CLIENT, STABLE_MS + 550, { allowDecide: true }).ok).toBe(false);
+    expect(log.releases).toHaveLength(1); // never fell back to searching PressLog!
+
+    // 2. Right click (even after an older eligible left release on the button) never gets a handle or harvests the left click.
+    const g2 = shown();
+    const log2 = new PressLog();
+    click(log2, 1000, 1100); // older left on button
+    log2.sample(s(1150, { x: 2050, y: 1015, right: true }));
+    log2.sample(s(1170, { x: 2050, y: 1015 }));
+    // Hostile addon lies b="L" on the right click: physical release is "R" so no handle is issued.
+    const rightLied = place(g2, log2, 1200, { r: "detail", x: 0.55, y: 0.525, b: "L" });
+    expect(rightLied.proof.ok).toBe(true);
+    expect(rightLied.clean.handle).toBeUndefined();
+    expect(g2.consumeClick(log2, rightLied.clean.handle, KEY, CLIENT, 1220, { allowDecide: true }).ok).toBe(false);
+    expect(log2.releases).toHaveLength(1); // older left release was NOT searched/harvested
+
+    // 3. Rapid clicks (Left on button, then Left outside button): newest release misses button -> no handle, no fallback.
+    const g3 = shown();
+    const log3 = new PressLog();
+    click(log3, 1000, 1100, 2050, 1015);
+    click(log3, 1150, 1200, 1700, 800); // inside detail (client 700,300 -> rel 0.2, 0.1667) but outside BTN
+    const missed = place(g3, log3, 1220, { r: "detail", x: 0.2, y: 0.1667, b: "L" });
+    expect(missed.proof.ok).toBe(true);
+    expect(missed.clean.handle).toBeUndefined();
+    expect(g3.consumeClick(log3, missed.clean.handle, KEY, CLIENT, 1240, { allowDecide: true }).ok).toBe(false);
+
+    // 4. keyOnly (data-grant) and allowDecide:false never issue or accept click handles, while proveKey still works.
+    const gKey = shown([card({ keyOnly: true })]);
+    const logKey = new PressLog();
+    click(logKey, 1000, 1200);
+    expect(place(gKey, logKey, 1220, { r: "detail", x: 0.55, y: 0.525, b: "L" }, true).clean.handle).toBeUndefined();
+    press(logKey, 1300);
+    expect(gKey.proveKey(logKey, F9, 1350)).toEqual({ ok: true, how: "bind", for: [KEY] });
+
+    const gNoClick = shown();
+    const logNoClick = new PressLog();
+    click(logNoClick, 1000, 1200);
+    expect(place(gNoClick, logNoClick, 1220, { r: "detail", x: 0.55, y: 0.525, b: "L" }, false).clean.handle).toBeUndefined();
+
+    // 5. Reject forged, wrong-action, expired, card-changed, moved-window, focus-lost, and reloaded handles (burning on first attempt).
+    const makeHandle = (gate: ApprovalGate, l: PressLog, at = 1200) => {
+      click(l, at - 200, at);
+      return place(gate, l, at + 20, { r: "detail", x: 0.55, y: 0.525, b: "L" }).clean.handle!;
+    };
+    // Forged handle
+    expect(shown().consumeClick(new PressLog(), "0".repeat(32), KEY, CLIENT, 1250, { allowDecide: true }).ok).toBe(false);
+    // Wrong action consumes handle so subsequent attempt with right action also fails
+    {
+      const gt = shown(); const lt = new PressLog(); const h = makeHandle(gt, lt);
+      expect(gt.consumeClick(lt, h, actKey({ ...ALLOW, requestId: "other" }), CLIENT, 1250, { allowDecide: true }).ok).toBe(false);
+      expect(gt.consumeClick(lt, h, KEY, CLIENT, 1250, { allowDecide: true }).ok).toBe(false);
+    }
+    // Expired (> CLICK_WINDOW_MS from original release)
+    {
+      const gt = shown(); const lt = new PressLog(); const h = makeHandle(gt, lt, 1200);
+      expect(gt.consumeClick(lt, h, KEY, CLIENT, 1200 + CLICK_WINDOW_MS + 1, { allowDecide: true }).ok).toBe(false);
+    }
+    // Card text / geometry changed before consume
+    {
+      const gt = shown(); const lt = new PressLog(); const h = makeHandle(gt, lt);
+      gt.report([card({ sig: "mutated" })], 1230);
+      expect(gt.consumeClick(lt, h, KEY, CLIENT, 1250, { allowDecide: true }).ok).toBe(false);
+    }
+    // Window moved before consume
+    {
+      const gt = shown(); const lt = new PressLog(); const h = makeHandle(gt, lt);
+      expect(gt.consumeClick(lt, h, KEY, { ...CLIENT, x: CLIENT.x + 10 }, 1250, { allowDecide: true }).ok).toBe(false);
+    }
+    // Focus lost / rearm / Glass reload invalidates handle
+    for (const disrupt of [(gt: ApprovalGate) => gt.setLive(false, 1230), (gt: ApprovalGate) => gt.rearm(1230), (gt: ApprovalGate) => gt.invalidateClicks()]) {
+      const gt = shown(); const lt = new PressLog(); const h = makeHandle(gt, lt);
+      disrupt(gt);
+      gt.setLive(true, 1240);
+      expect(gt.consumeClick(lt, h, KEY, CLIENT, 1250, { allowDecide: true }).ok).toBe(false);
+    }
+
+    // 6. copyReply works through the exact same single-use correlation gate even when approveByClick is off.
+    const COPY = { type: "copyReply", thread: "q1", label: "a1" };
+    const COPY_KEY = actKey(COPY);
+    const gCopy = shown([card({ act: COPY })]);
+    const logCopy = new PressLog();
+    click(logCopy, 1000, 1200);
+    const placedCopy = place(gCopy, logCopy, 1220, { r: "detail", x: 0.55, y: 0.525, b: "L" }, false);
+    expect(placedCopy.clean.handle).toBeTypeOf("string");
+    expect(gCopy.consumeClick(logCopy, placedCopy.clean.handle, COPY_KEY, CLIENT, 1250, { allowDecide: false })).toEqual({ ok: true, how: "click", for: [COPY_KEY] });
+    expect(gCopy.consumeClick(logCopy, placedCopy.clean.handle, COPY_KEY, CLIENT, 1250, { allowDecide: false }).ok).toBe(false);
   });
 });
 

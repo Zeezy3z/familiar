@@ -20,6 +20,9 @@ interface StartCfg {
   w: number;
   h: number;
   fps: number;
+  /** Capture source kind: window capture uses corner-first acquisition with same-frame full
+   * fallback; screen capture keeps full-first acquisition when whole-frame search is due. */
+  mode?: "window" | "screen";
   /** Client-area origin inside the captured frame (title bar offset when windowed). */
   clientX: number;
   clientY: number;
@@ -135,17 +138,24 @@ async function start(cfg: StartCfg) {
   stats.fpsCap = track.getSettings().frameRate ?? cfg.fps;
   const proc = new window.MediaStreamTrackProcessor({ track });
   const reader = proc.readable.getReader();
-  // The strip is anchored to a client corner: search those before the whole frame.
+  // The strip is anchored to a client corner: in window capture read corners first and only read
+  // the full frame from the same VideoFrame if corners miss; keep screen capture full-first when due.
   const client = { x: cfg.clientX, y: cfg.clientY, width: cfg.clientW ?? cfg.w - cfg.clientX, height: cfg.clientH ?? cfg.h - cfg.clientY };
-  const dec = new StripDecoder({ hints: clientCorners({ width: cfg.w, height: cfg.h }, client) });
+  const dec = new StripDecoder({
+    hints: clientCorners({ width: cfg.w, height: cfg.h }, client),
+    preferHintsFirst: cfg.mode !== "screen",
+  });
   let lastDiag = 0;
   let lastSeq = -1;
   let fpsCount = 0;
   let fpsAt = performance.now();
   const bufs: Uint8Array[] = [];
+  // Keep any large full-frame scratch allocation separate from small region buffers so it can be
+  // dropped as soon as a stable lock is acquired (releasing ~42.8 MB on 5K displays).
+  let fullBuf: Uint8Array | null = null;
 
-  /** Copy part of the frame (even-aligned: the frame is I420) into the reusable buffer `slot`. */
-  async function region(frame: any, b: Box, slot: number): Promise<View> {
+  /** Copy part of the frame (even-aligned: the frame is I420) into a reusable buffer. */
+  async function region(frame: any, b: Box, slot: number, useFullBuf = false): Promise<View> {
     const fw = frame.displayWidth,
       fh = frame.displayHeight;
     const x0 = Math.max(0, Math.floor(b.x)) & ~1;
@@ -155,8 +165,15 @@ async function start(cfg: StartCfg) {
     const rw = Math.max(2, x1 - x0),
       rh = Math.max(2, y1 - y0);
     const size = rw * rh * 4;
-    if (!bufs[slot] || bufs[slot].length < size) bufs[slot] = new Uint8Array(size);
-    const data = bufs[slot].subarray(0, size);
+    const isWhole = useFullBuf || (rw >= (fw & ~1) && rh >= (fh & ~1));
+    let data: Uint8Array;
+    if (isWhole) {
+      if (!fullBuf || fullBuf.length < size) fullBuf = new Uint8Array(size);
+      data = fullBuf.subarray(0, size);
+    } else {
+      if (!bufs[slot] || bufs[slot].length < size) bufs[slot] = new Uint8Array(size);
+      data = bufs[slot].subarray(0, size);
+    }
     await frame.copyTo(data, { rect: { x: x0, y: y0, width: rw, height: rh }, format: "RGBA", colorSpace: "srgb" });
     return { width: rw, height: rh, data, ox: x0, oy: y0 };
   }
@@ -188,16 +205,32 @@ async function start(cfg: StartCfg) {
         stats.lock = dec.lock;
         bridge.send("stats", { ...stats });
       }
-      // Locked: the strip's box. Searching: the client corners often, the whole frame now and then.
+      // Locked: the strip's box. Searching: client corners first (with same-frame whole-frame fallback
+      // when due in window capture), or whole frame when due in screen capture.
       const boxes = dec.plan(now, fw, fh);
       if (!boxes.length) continue;
       const views: View[] = [];
-      for (let i = 0; i < boxes.length; i++) views.push(await region(frame, boxes[i], i));
-      const wasLocked = !!dec.lock;
-      const r = dec.decode(views, now);
+      for (let i = 0; i < boxes.length; i++) {
+        views.push(await region(frame, boxes[i], i));
+        if (my !== session) break;
+      }
+      if (my !== session) break;
+      const prevLock = dec.lock ? { x: dec.lock.x, y: dec.lock.y, pitch: dec.lock.pitch } : null;
+      const wasLocked = !!prevLock;
+      let r = dec.decode(views, now);
+      let fullView: View | undefined = !wasLocked && views.length === 1 && views[0].width >= (fw & ~1) && views[0].height >= (fh & ~1) ? views[0] : undefined;
+      if (!r.ok && !wasLocked && dec.canFallbackFull(now)) {
+        fullView = await region(frame, { x: 0, y: 0, w: fw, h: fh }, 0, true);
+        if (my !== session) break;
+        r = dec.decodeFullFallback(fullView, now);
+      }
       if (r.ok) {
-        if (!wasLocked) {
-          bridge.send("log", `[capture] locked at ${r.lock.x.toFixed(1)},${r.lock.y.toFixed(1)} pitch ${r.lock.pitch.toFixed(2)}`);
+        // Release any full-frame scratch buffer and extra corner slots once locked.
+        if (fullBuf) fullBuf = null;
+        if (bufs.length > 1) bufs.length = 1;
+        const lockChanged = !prevLock || prevLock.x !== r.lock.x || prevLock.y !== r.lock.y || prevLock.pitch !== r.lock.pitch;
+        if (lockChanged) {
+          if (!prevLock) bridge.send("log", `[capture] locked at ${r.lock.x.toFixed(1)},${r.lock.y.toFixed(1)} pitch ${r.lock.pitch.toFixed(2)}`);
           // Main's screen-capture gate checks where the strip is: tell it before this lock's messages.
           stats.lock = dec.lock;
           bridge.send("stats", { ...stats });
@@ -207,10 +240,9 @@ async function start(cfg: StartCfg) {
       }
       if (wasLocked && r.reason === "crc") stats.crc++;
       if (r.reason === "ramp") stats.rampAt = Date.now();
-      const full = !wasLocked && views.length === 1 && views[0].width >= (fw & ~1) && views[0].height >= (fh & ~1);
-      if (full && Date.now() - lastDiag > 10_000) {
+      if (fullView && Date.now() - lastDiag > 10_000) {
         lastDiag = Date.now();
-        const img = views[0];
+        const img = fullView;
         if (r.reason === "ramp" && r.levels)
           bridge.send("log", `[capture] strip seen but its grey steps run together (HDR or a colour filter?): R ${r.levels[0].map(Math.round).join("/")} G ${r.levels[1].map(Math.round).join("/")} B ${r.levels[2].map(Math.round).join("/")}`);
         // Diagnostics: what does the client's top-left corner look like in the capture?

@@ -1,11 +1,12 @@
 // WoW install discovery and addon installation against throwaway install trees (no real WoW folder,
 // no registry). Junctions need no admin on Windows.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DEFAULT_CONFIG } from "../src/hub/config";
-import { buildSnapshot, findWowInstall, ifaceOf, installAddon, interfaceCheck, readBuildInfo, readFlavorInfo, tocInterfaces, uninstallAddon, WowInstall } from "../src/main/wow";
+import { buildSnapshot, findWowInstall, ifaceOf, installAddon, interfaceCheck, readBuildInfo, readFlavorInfo, SnapshotWriter, tocInterfaces, uninstallAddon, WowInstall } from "../src/main/wow";
 
 const REPO_ADDON = path.resolve(__dirname, "..", "..", "addon", "Familiar");
 const REPO_TOC = path.join(REPO_ADDON, "Familiar.toc");
@@ -185,6 +186,88 @@ describe("the saved in-game copy (FamiliarSync)", () => {
     expect(buildSnapshot(hubWith(), { stopping: true })).toMatch(/^  stoppedAt = \d+,$/m);
     const warn = buildSnapshot(hubWith({ storage: { level: "warn", text: 'Saved quests need attention: "copy" kept' } }));
     expect(warn).toContain('  notice = "Saved quests need attention: \\"copy\\" kept",');
+  });
+
+  it("SnapshotWriter caches {path, body} only after write succeeds, retries transiently with bounded backoff, invalidates on destination change, and preserves heartbeat/stopping", () => {
+    vi.useFakeTimers();
+    const nodeFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+    const actualWrite = nodeFs.writeFileSync;
+    try {
+      const dirA = dir("fam-sync-a-");
+      const dirB = dir("fam-sync-b-");
+      const fileA = path.join(dirA, "FamiliarSync.lua");
+      const fileB = path.join(dirB, "FamiliarSync.lua");
+      let target: string | null = fileA;
+      const logs: string[] = [];
+      let failRemaining = 1;
+      let attempts = 0;
+      const spy = vi.spyOn(nodeFs, "writeFileSync").mockImplementation(((p: any, ...args: any[]) => {
+        if (String(p).endsWith("FamiliarSync.lua.tmp")) {
+          attempts++;
+          if (failRemaining > 0) {
+            failRemaining--;
+            throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+          }
+        }
+        return (actualWrite as any)(p, ...args);
+      }) as any);
+      syncBuiltinESMExports();
+      try {
+        const writer = new SnapshotWriter(hubWith(), () => target, (s) => logs.push(s));
+
+        // 1. Failed write does NOT cache body; identical retry succeeds; subsequent identical call skips.
+        expect(writer.writeNow()).toBe(false);
+        expect(attempts).toBe(1);
+        expect(fs.existsSync(fileA)).toBe(false);
+        // Immediate identical ordinary write must retry instead of being suppressed by a premature cache.
+        expect(writer.writeNow()).toBe(true);
+        expect(attempts).toBe(2);
+        expect(fs.readFileSync(fileA, "utf8")).not.toMatch(/SECRET|title/);
+        // Now cached: identical write to same path skips.
+        expect(writer.writeNow()).toBe(true);
+        expect(attempts).toBe(2);
+
+        // 2. Destination path change invalidates cache and writes to the new file.
+        target = fileB;
+        expect(writer.writeNow()).toBe(true);
+        expect(attempts).toBe(3);
+        expect(fs.existsSync(fileB)).toBe(true);
+        expect(writer.writeNow()).toBe(true);
+        expect(attempts).toBe(3);
+
+        // 3. Forced heartbeat and stopping writes always write even when unchanged.
+        expect(writer.writeNow({ force: true })).toBe(true);
+        expect(attempts).toBe(4);
+        expect(writer.writeNow({ stopping: true })).toBe(true);
+        expect(attempts).toBe(5);
+        expect(fs.readFileSync(fileB, "utf8")).toMatch(/stoppedAt = \d+/);
+
+        // 4. Bounded transient retries stop after MAX_RETRIES (3) on persistent failure, and succeed when failure clears.
+        const beforeBound = attempts;
+        failRemaining = 100;
+        writer.schedule();
+        vi.advanceTimersByTime(3000); // initial attempt (+1)
+        vi.advanceTimersByTime(60_000); // all bounded retries (+3) -> no infinite retry loop
+        expect(attempts - beforeBound).toBe(4); // 1 initial + 3 retries
+
+        // Transient failure that clears after 2 attempts recovers automatically on scheduled retry.
+        const beforeRecover = attempts;
+        failRemaining = 1;
+        target = fileA; // different path -> needs write
+        writer.schedule();
+        vi.advanceTimersByTime(3000); // fails
+        expect(attempts - beforeRecover).toBe(1);
+        vi.advanceTimersByTime(2000); // retry #1 succeeds!
+        expect(attempts - beforeRecover).toBe(2);
+        vi.advanceTimersByTime(60_000); // no further retries
+        expect(attempts - beforeRecover).toBe(2);
+      } finally {
+        spy.mockRestore();
+        syncBuiltinESMExports();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

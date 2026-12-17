@@ -188,8 +188,14 @@ local function rowHeight(scale)
   return floor(UI.BASE_ROW_H * (tonumber(scale) or 1) + 0.5)
 end
 
+local lastHoverRow = nil
+
 -- Rows (a hint line + hover highlight; clicks go through the list surface) ----------------------
 local function layoutRows()
+  if lastHoverRow then
+    lastHoverRow.hl:Hide()
+    lastHoverRow = nil
+  end
   local c = listPane.content
   local n = max(1, floor(c:GetHeight() / UI.ROW_H))
   for i = 1, max(n, #rows) do
@@ -225,10 +231,23 @@ end
 -- Hover highlight follows the cursor without stealing mouse events from the surface.
 local function updateRowHover()
   if not listPane:IsMouseOver() then
-    for _, r in ipairs(rows) do r.hl:Hide() end
+    if lastHoverRow then
+      lastHoverRow.hl:Hide()
+      lastHoverRow = nil
+    end
     return
   end
-  for _, r in ipairs(rows) do r.hl:SetShown(r:IsShown() and r:IsMouseOver()) end
+  if lastHoverRow and lastHoverRow:IsShown() and lastHoverRow:IsMouseOver() then return end
+  local hit = nil
+  for _, r in ipairs(rows) do
+    if r:IsShown() and r:IsMouseOver() then
+      hit = r
+      break
+    end
+  end
+  if lastHoverRow and lastHoverRow ~= hit then lastHoverRow.hl:Hide() end
+  if hit then hit.hl:Show() end
+  lastHoverRow = hit
 end
 
 -- Saved status (FamiliarSync, loaded at login / reload) -----------------------------------------
@@ -349,7 +368,7 @@ end
 
 -- Send a prompt (escaped as typed in WoW) to the selected quest.
 function UI.SendPrompt(text)
-  return UI.SendTyped({ t = "prompt", text = ns.Unescape(text), ctx = ns.GameContext() }, text)
+  return UI.SendTyped({ t = "prompt", text = ns.Unescape(text), ctx = ns.GameContext(), noCtx = (not ns.db.chatContext) or nil }, text)
 end
 
 -- Ctrl+Up recalls anything sent: composer, /fam <text>, /fam claude|codex <text>.
@@ -689,6 +708,12 @@ function UI.Init()
   listPane:SetWidth(230)
   UI.MakeSurface(listPane.content, "list")
   listPane.content:HookScript("OnUpdate", ns.Guard("row highlight", updateRowHover))
+  listPane.content:HookScript("OnHide", function()
+    if lastHoverRow then
+      lastHoverRow.hl:Hide()
+      lastHoverRow = nil
+    end
+  end)
   listPane.content:SetScript("OnSizeChanged", function() layoutRows(); ns.Layout.Dirty() end)
   UI.listPane = listPane
 

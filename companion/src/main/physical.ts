@@ -83,11 +83,32 @@ export class PressLog {
   ups: { at: number; vk: number }[] = [];
   trail: { at: number; x: number; y: number }[] = [];
   private prev?: Sample;
+  private nextReleaseId = 1;
+  private releaseIds = new WeakMap<Release, number>();
+
+  /** Unique monotonic identity for a physical release (assigned in main on edge detection). */
+  releaseId(r: Release): number {
+    let id = this.releaseIds.get(r);
+    if (id === undefined) {
+      id = this.nextReleaseId++;
+      this.releaseIds.set(r, id);
+    }
+    return id;
+  }
+
   sample(s: Sample) {
     const p = this.prev;
     if (p) {
-      if (p.left && !s.left) this.releases.push({ at: s.at, x: s.x, y: s.y, button: "L" });
-      if (p.right && !s.right) this.releases.push({ at: s.at, x: s.x, y: s.y, button: "R" });
+      if (p.left && !s.left) {
+        const r: Release = { at: s.at, x: s.x, y: s.y, button: "L" };
+        this.releaseIds.set(r, this.nextReleaseId++);
+        this.releases.push(r);
+      }
+      if (p.right && !s.right) {
+        const r: Release = { at: s.at, x: s.x, y: s.y, button: "R" };
+        this.releaseIds.set(r, this.nextReleaseId++);
+        this.releases.push(r);
+      }
       for (const vk of s.down) if (!p.down.has(vk)) this.keys.push({ at: s.at, vk, ctrl: s.ctrl, shift: s.shift, alt: s.alt });
       for (const vk of p.down) if (!s.down.has(vk)) this.ups.push({ at: s.at, vk });
     }
@@ -125,6 +146,7 @@ export function corroborateClick(
   reported: { x: number; y: number } | undefined,
   now: number,
   toClient: (x: number, y: number) => { x: number; y: number } | null,
+  onMatch?: (release: Release, releaseId: number) => void,
 ): Proof {
   if (!Array.isArray(rect) || !(rect[2] > 0) || !(rect[3] > 0)) return { ok: false, how: "click", why: "no rect" };
   for (let i = log.releases.length - 1; i >= 0; i--) {
@@ -138,9 +160,27 @@ export function corroborateClick(
     if (reported && !(Math.abs(rx - reported.x) <= CLICK_TOL && Math.abs(ry - reported.y) <= CLICK_TOL))
       return { ok: false, how: "click", why: "reported position does not match the mouse" };
     log.releases.splice(i, 1);
+    onMatch?.(r, log.releaseId(r));
     return { ok: true, how: "click", x: Math.round(rx * 1e4) / 1e4, y: Math.round(ry * 1e4) / 1e4 };
   }
   return { ok: false, how: "click", why: "no mouse release on it" };
+}
+
+/** Build a clean click payload for the Glass, stripping any addon-supplied correlation fields. */
+export function sanitizedClickForGlass(
+  m: { r?: unknown; x?: unknown; y?: unknown; b?: unknown },
+  placed?: { x?: number; y?: number },
+  handle?: string,
+): { t: "click"; r: unknown; x: unknown; y: unknown; b: "L" | "R"; handle?: string } {
+  const out: { t: "click"; r: unknown; x: unknown; y: unknown; b: "L" | "R"; handle?: string } = {
+    t: "click",
+    r: m.r,
+    x: placed?.x ?? m.x,
+    y: placed?.y ?? m.y,
+    b: m.b === "R" ? "R" : "L",
+  };
+  if (handle) out.handle = handle;
+  return out;
 }
 
 // ---- the approval gate ---------------------------------------------------------------------------
@@ -151,12 +191,42 @@ const MAX_BUTTON = { w: 0.5, h: 0.2 };
 
 /** One granting button as the Glass painted it. `rect` (the button) and `card` (its card) are
  * fractions of the Glass viewport, which covers the game's client area; `sig` changes with the
- * card's text. */
+ * card's text. `keyOnly`: true for a non-clickable `data-grant` indicator (Approve key only). */
 export interface Painted {
   act: { type: string; thread?: string; requestId?: string; decision?: string; label?: string; hash?: string };
   rect: Rect;
   card: Rect;
   sig: string;
+  keyOnly?: boolean;
+}
+
+interface ReservedClick {
+  handle: string;
+  releaseId: number;
+  at: number;
+  x: number;
+  y: number;
+  button: "L";
+  key: string;
+  rect: Rect;
+  card: Rect;
+  sig: string;
+  eligibleFrom: number;
+  generation: number;
+  client: Box;
+}
+
+function opaqueHandle(): string {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+  return out;
+}
+
+function screenBox(rect: Rect, client: Box): Box {
+  const [x, y, w, h] = rect;
+  return { x: client.x + x * client.width, y: client.y + y * client.height, width: w * client.width, height: h * client.height };
 }
 
 const isFrac = (r: unknown): r is Rect =>
@@ -168,6 +238,9 @@ const isFrac = (r: unknown): r is Rect =>
 export class ApprovalGate {
   private targets = new Map<string, { p: Painted; since: number }>();
   private liveSince: number | undefined;
+  private generation = 0;
+  private reserved = new Map<string, ReservedClick>();
+  private usedReleaseIds = new Set<number>();
 
   /** The Glass renderer's list of the granting buttons it has on screen (replaces the last list).
    * A button that moved or resized, or whose card changed, starts its wait again; malformed,
@@ -179,11 +252,12 @@ export class ApprovalGate {
       const act = raw?.act;
       if (!act || typeof act.type !== "string" || typeof raw.sig !== "string" || raw.sig.length > 64) continue;
       if (!isFrac(raw.rect) || !isFrac(raw.card) || raw.rect[2] > MAX_BUTTON.w || raw.rect[3] > MAX_BUTTON.h) continue;
-      const p: Painted = { act, rect: [...raw.rect] as Rect, card: [...raw.card] as Rect, sig: raw.sig };
+      const keyOnly = raw.keyOnly === true ? true : undefined;
+      const p: Painted = { act, rect: [...raw.rect] as Rect, card: [...raw.card] as Rect, sig: raw.sig, ...(keyOnly ? { keyOnly } : {}) };
       const key = actKey(act);
       if (next.has(key)) twice.add(key);
       const old = this.targets.get(key);
-      const same = !!old && old.p.sig === p.sig && String(old.p.rect) === String(p.rect) && String(old.p.card) === String(p.card);
+      const same = !!old && old.p.sig === p.sig && !!old.p.keyOnly === !!p.keyOnly && String(old.p.rect) === String(p.rect) && String(old.p.card) === String(p.card);
       next.set(key, { p, since: same ? old.since : now });
     }
     for (const key of twice) next.delete(key);
@@ -191,16 +265,35 @@ export class ApprovalGate {
   }
 
   /** Live: the Glass is showing, the game (or the Glass) is the foreground window and the link is
-   * up. Losing any of them voids every card's wait. */
+   * up. Losing any of them voids every card's wait and invalidates in-flight click handles. */
   setLive(live: boolean, now: number) {
-    if (!live) this.liveSince = undefined;
-    else this.liveSince ??= now;
+    if (!live) {
+      if (this.liveSince !== undefined || this.reserved.size) {
+        this.liveSince = undefined;
+        this.generation++;
+        this.reserved.clear();
+      }
+    } else this.liveSince ??= now;
   }
 
   /** The window or the layout moved, or the link reconnected: every card waits again. */
   rearm(now: number) {
     for (const t of this.targets.values()) t.since = now;
     if (this.liveSince !== undefined) this.liveSince = now;
+    this.generation++;
+    this.reserved.clear();
+  }
+
+  /** Invalidate all in-flight click correlation handles (e.g. Glass reload). */
+  invalidateClicks() {
+    this.generation++;
+    this.reserved.clear();
+  }
+
+  private pruneReserved(now: number) {
+    for (const [h, r] of this.reserved) {
+      if (r.generation !== this.generation || now - r.at > CLICK_WINDOW_MS) this.reserved.delete(h);
+    }
   }
 
   get size() {
@@ -219,6 +312,101 @@ export class ApprovalGate {
   eligibleAt(key: string): number | undefined {
     const t = this.targets.get(key);
     return t && this.liveSince !== undefined ? Math.max(t.since, this.liveSince) + STABLE_MS : undefined;
+  }
+
+  /** Reserve a physical release already matched by placement (`corroborateClick`) and issue an
+   * opaque single-use correlation handle ONLY when it is an eligible left release inside a unique
+   * clickable painted target. Bound strictly in main to release identity, timestamp, coords,
+   * window/client generation, canonical action, painted button/card geometry/sig and eligibility epoch. */
+  reserveClick(
+    log: PressLog,
+    release: Release,
+    releaseId: number,
+    client: Box | null,
+    now: number,
+    opts?: { allowDecide?: boolean },
+  ): string | undefined {
+    this.pruneReserved(now);
+    if (release.button !== "L" || !client || this.liveSince === undefined) return undefined;
+    if (now - release.at > CLICK_WINDOW_MS || now < release.at) return undefined;
+    if (this.usedReleaseIds.has(releaseId)) return undefined;
+
+    const matches: { key: string; t: { p: Painted; since: number }; box: Box }[] = [];
+    for (const [key, t] of this.targets) {
+      if (t.p.keyOnly) continue;
+      if (t.p.act.type === "decide" && opts?.allowDecide === false) continue;
+      const box = screenBox(t.p.rect, client);
+      if (inBox(box, release.x, release.y)) matches.push({ key, t, box });
+    }
+    if (matches.length !== 1) return undefined;
+    const { key, t, box } = matches[0];
+    const from = this.eligibleAt(key);
+    if (from === undefined || release.at < from) return undefined;
+    const entered = log.enteredAt(box, release.at);
+    if (entered === undefined || entered < from) return undefined;
+
+    this.usedReleaseIds.add(releaseId);
+    if (this.usedReleaseIds.size > 512) this.usedReleaseIds.delete(this.usedReleaseIds.values().next().value!);
+    const handle = opaqueHandle();
+    this.reserved.set(handle, {
+      handle,
+      releaseId,
+      at: release.at,
+      x: release.x,
+      y: release.y,
+      button: "L",
+      key,
+      rect: [...t.p.rect] as Rect,
+      card: [...t.p.card] as Rect,
+      sig: t.p.sig,
+      eligibleFrom: from,
+      generation: this.generation,
+      client: { x: client.x, y: client.y, width: client.width, height: client.height },
+    });
+    return handle;
+  }
+
+  /** Consume an echoed click correlation handle on the first attempt and revalidate every
+   * physical, geometric, settling, window-generation and card-identity condition. Never falls
+   * back to searching `log.releases` for another release. */
+  consumeClick(
+    log: PressLog,
+    handle: unknown,
+    key: string,
+    client: Box | null,
+    now: number,
+    opts?: { allowDecide?: boolean },
+  ): Proof {
+    if (typeof handle !== "string" || !handle) {
+      this.pruneReserved(now);
+      return { ok: false, how: "click", why: "no mouse release on the Glass button" };
+    }
+    const r = this.reserved.get(handle);
+    this.reserved.delete(handle); // single-use: burned unconditionally on first attempt
+    this.pruneReserved(now);
+    if (!r) return { ok: false, how: "click", why: "no mouse release on the Glass button" };
+    if (r.button !== "L") return { ok: false, how: "click", why: "right clicks cannot grant" };
+    if (this.liveSince === undefined || r.generation !== this.generation)
+      return { ok: false, how: "click", why: "the Glass moved or lost focus" };
+    if (!client || client.x !== r.client.x || client.y !== r.client.y || client.width !== r.client.width || client.height !== r.client.height)
+      return { ok: false, how: "click", why: "the game window moved" };
+    if (now - r.at > CLICK_WINDOW_MS || now < r.at)
+      return { ok: false, how: "click", why: "no mouse release on the Glass button" };
+    if (r.key !== key) return { ok: false, how: "click", why: "no mouse release on the Glass button" };
+    const t = this.targets.get(key);
+    const from = this.eligibleAt(key);
+    if (!t || t.p.keyOnly || from === undefined) return { ok: false, how: "click", why: "that button is not on the Glass" };
+    if (t.p.act.type === "decide" && opts?.allowDecide === false)
+      return { ok: false, how: "click", why: "click approval is switched off" };
+    if (t.p.sig !== r.sig || String(t.p.rect) !== String(r.rect) || String(t.p.card) !== String(r.card) || from !== r.eligibleFrom)
+      return { ok: false, how: "click", why: "the card changed before the click completed" };
+    if (r.at < from) return { ok: false, how: "click", why: TOO_SOON };
+    const box = screenBox(t.p.rect, client);
+    if (!inBox(box, r.x, r.y)) return { ok: false, how: "click", why: "no mouse release on the Glass button" };
+    const entered = log.enteredAt(box, r.at);
+    if (entered === undefined || entered < from)
+      return { ok: false, how: "click", why: "the pointer was on the button before the request settled" };
+    return { ok: true, how: "click", for: [key] };
   }
 
   /** The registered Approve key (exactly its modifiers) was pressed and released within
@@ -244,9 +432,8 @@ export class ApprovalGate {
   proveClick(log: PressLog, key: string, client: Box | null, now: number): Proof {
     const t = this.targets.get(key);
     const from = this.eligibleAt(key);
-    if (!t || from === undefined || !client) return { ok: false, how: "click", why: "that button is not on the Glass" };
-    const [x, y, w, h] = t.p.rect;
-    const box: Box = { x: client.x + x * client.width, y: client.y + y * client.height, width: w * client.width, height: h * client.height };
+    if (!t || t.p.keyOnly || from === undefined || !client) return { ok: false, how: "click", why: "that button is not on the Glass" };
+    const box = screenBox(t.p.rect, client);
     for (let i = log.releases.length - 1; i >= 0; i--) {
       const r = log.releases[i];
       if (now - r.at > CLICK_WINDOW_MS) break;
