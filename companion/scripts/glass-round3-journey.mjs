@@ -273,7 +273,7 @@ export async function glassRound3Journey(page, origin) {
   await open('welcome-empty');
   w = await head();
   check('welcome: no quests yet, the familiar sleeps and says how to wake it', !!w && w.cls === 'welcome asleep' && w.src === 'assets/asleep-192.png' && w.loaded
-    && w.big === 'No quests yet.' && w.sub === 'Wake me with + Claude or + Codex, or ask a question with + Chat.');
+    && w.big === 'No quests yet.' && w.sub === 'Wake me with + Quest, or ask a question with + Chat.');
   await open('welcome-working');
   w = await head();
   check('welcome: a running quest shows the working face and the count', !!w && w.cls === 'welcome working' && w.src === 'assets/working-192.png' && w.loaded
