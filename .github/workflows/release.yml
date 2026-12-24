@@ -1,59 +1,107 @@
 name: Addon release
+# A v* tag push builds the addon zip and the app zip, then publishes both as one GitHub release.
+# A manual run (workflow_dispatch) is a dry run: the same jobs on a branch, without the two steps
+# that create and publish the release. Setup and checklist: docs/releasing.md.
+#
+# Building and publishing are separate jobs. The jobs that run repository scripts, npm or the addon
+# packager have contents: read and hand their files on as artifacts, with each file's SHA-256 as a
+# job output. The publish job checks out nothing and runs only the commands written here.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false # never cancel a half-uploaded release
+defaults:
+  run:
+    shell: bash # on every runner, with pipefail
 
 jobs:
-  # Typecheck, tests and build of the tagged commit: the same job pull requests run (windows.yml).
-  # Every job that publishes needs it, so a tag whose checks fail publishes nothing.
+  # The name the files carry: the tag, or `git describe` (v0.6.0-39-g2bfa69a) in a dry run, which is
+  # also what the packager calls an untagged commit.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.name.outputs.tag }}
+    steps:
+      # installer.yml adds its files to a release whenever the ref is a v* tag.
+      - name: A dry run starts from a branch
+        if: github.event_name != 'push' && github.ref_type != 'branch'
+        run: |
+          echo "::error::start a dry run from a branch, not from $GITHUB_REF"
+          exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0 # full history + tags, for git describe
+          persist-credentials: false
+      - name: Tag matches Familiar.toc and companion/package.json
+        id: name
+        run: |
+          toc=$(sed -n 's/^## Version:[[:space:]]*//p' addon/Familiar/Familiar.toc | tr -d '\r')
+          pkg=$(jq -r .version companion/package.json)
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tag=$GITHUB_REF_NAME
+            want="v$toc"
+          else
+            tag=$(git describe --tags --abbrev=7 --exclude='*[Aa][Ll][Pp][Hh][Aa]*')
+            want=$tag # nothing to match yet: the version files may still name the last release
+          fi
+          if [ "$tag" != "$want" ] || [ "$toc" != "$pkg" ]; then
+            echo "::error::tag $tag, Familiar.toc $toc and package.json $pkg must agree (tag = v<version>)"
+            exit 1
+          fi
+          [[ $tag =~ ^v[0-9A-Za-z._-]+$ ]] || { echo "::error::$tag cannot be part of a file name"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  # Typecheck, tests and build of this commit: the same job pull requests run (windows.yml).
+  # Every build job needs it, so a tag whose checks fail publishes nothing.
   verify:
+    needs: plan
     uses: ./.github/workflows/windows.yml
 
   addon:
-    needs: verify
-    permissions:
-      contents: write # the packager creates the GitHub release and uploads the addon zip + release.json
+    needs: [plan, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      zip-sha256: ${{ steps.files.outputs.zip-sha256 }}
+      json-sha256: ${{ steps.files.outputs.json-sha256 }}
+      notes-sha256: ${{ steps.files.outputs.notes-sha256 }}
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ needs.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0 # full history + tags: the packager builds the changelog since the previous tag
           persist-credentials: false
-      - name: Tag matches Familiar.toc and companion/package.json
-        run: |
-          toc=$(sed -n 's/^## Version:[[:space:]]*//p' addon/Familiar/Familiar.toc | tr -d '\r')
-          pkg=$(jq -r .version companion/package.json)
-          if [ "$TAG" != "v$toc" ] || [ "$toc" != "$pkg" ]; then
-            echo "::error::tag $TAG, Familiar.toc $toc and package.json $pkg must agree (tag = v<version>)"
-            exit 1
-          fi
-      # GitHub only. CurseForge/Wago uploads are skipped while CF_API_TOKEN/WAGO_API_TOKEN and the
-      # TOC project IDs are absent (docs/releasing.md). WoWInterface does not support WoW: Forever.
+      # -d: package only, upload nowhere (GitHub, CurseForge, Wago). WoWInterface does not support
+      # WoW: Forever.
       - uses: BigWigsMods/packager@e50a250f8705041e40f2fa1ddcb280a686d65aa0 # v2.6.1
+        with:
+          args: -d
         env:
-          GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }} # read by v2.6.1 and by master (GITHUB_OAUTH is deprecated there)
-      - name: Verify the released addon zip
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }} # read-only here; when set, the changelog links the previous releases
+      # The packager writes release.json only while uploading, so this writes the same file.
+      - name: Check the addon zip and write release.json
         run: |
-          dir="$RUNNER_TEMP/verify"
+          dir="$RUNNER_TEMP/addon"
           mkdir -p "$dir"
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$dir" --pattern 'Familiar-*.zip' --pattern release.json
+          fail() { echo "::error::$1"; exit 1; }
           shopt -s nullglob
-          zips=("$dir"/Familiar-*.zip)
-          [ "${#zips[@]}" -eq 1 ] || { echo "::error::expected exactly one Familiar-*.zip asset, found ${#zips[@]}"; exit 1; }
-          zip=${zips[0]}
+          zips=(.release/*.zip)
+          [ "${#zips[@]}" -eq 1 ] || fail "expected exactly one zip from the packager, found ${#zips[@]}"
+          name="Familiar-$TAG-forever.zip"
+          [ "$(basename "${zips[0]}")" = "$name" ] || fail "the packager wrote $(basename "${zips[0]}"), expected $name"
+          zip="$dir/$name"
+          cp "${zips[0]}" "$zip"
           unzip -l "$zip"
           entries=$(unzip -Z1 "$zip")
-          fail() { echo "::error::$1"; exit 1; }
           [ "$(cut -d/ -f1 <<< "$entries" | sort -u)" = Familiar ] || fail "zip must have the single root folder Familiar/"
           grep -qx 'Familiar/Familiar.toc' <<< "$entries" || fail "Familiar/Familiar.toc missing"
           # Not a TOC entry, so the TOC check below would not notice it missing.
@@ -61,14 +109,16 @@ jobs:
           ! grep -E '^Familiar/(addon|companion|docs)/' <<< "$entries" || fail "non-addon folders leaked into the zip"
           unzip -p "$zip" Familiar/Familiar.toc | tr -d '\r' | grep -v -e '^#' -e '^[[:space:]]*$' | tr '\' '/' |
             while read -r f; do grep -qx "Familiar/$f" <<< "$entries" || fail "TOC lists $f but the zip lacks it"; done
-          jq -e --arg f "$(basename "$zip")" \
-            '.releases[0].filename == $f and any(.releases[0].metadata[]; .flavor == "forever")' \
-            "$dir/release.json" || fail "release.json does not describe $(basename "$zip") as flavor forever"
+          interfaces=$(unzip -p "$zip" Familiar/Familiar.toc | tr -d '\r' | sed -n 's/^## Interface:[[:space:]]*//p')
+          jq -nce --arg version "$TAG" --arg filename "$name" --arg interfaces "$interfaces" '
+            ($interfaces | split(",") | map(gsub("\\s"; "") | tonumber)) as $all
+            | if ($all | length) > 0 and all($all[]; . >= 16000 and . < 17000) then . else error("Interface \($interfaces) is not all WoW: Forever (16xxx)") end
+            | {releases: [{name: "Familiar", version: $version, filename: $filename, nolib: false,
+                metadata: [$all[] | {flavor: "forever", interface: .}]}]}' > "$dir/release.json"
+          cat "$dir/release.json"
       # The notes start with docs/release-body.md (media, "Familiar in one minute", downloads) above
-      # the packager's changelog. Between markers, so a rerun replaces it instead of adding another.
-      - name: Put docs/release-body.md at the top of the release notes
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # the packager's changelog.
+      - name: Write the release notes
         run: |
           media=
           for f in familiar.gif approval.png; do
@@ -84,34 +134,38 @@ jobs:
           top=${top//'{{REPO}}'/"$GITHUB_REPOSITORY"}
           ! grep -q '{{' <<< "$top" || { echo "::error::docs/release-body.md has a placeholder release.yml does not fill"; exit 1; }
           top=$(sed '/./,$!d' <<< "$top") # no leading blank lines
-          old=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body) # its own line: a failure stops the step
-          old=$(sed -e '/^<!-- release-body -->$/,/^<!-- \/release-body -->$/d' -e '/./,$!d' <<< "$old")
-          printf '<!-- release-body -->\n%s\n<!-- /release-body -->\n\n%s\n' "$top" "$old" > "$RUNNER_TEMP/notes.md"
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
-      # Beta: version strings stay plain (0.1.0); "beta" lives only in the release title.
-      # Remove this step (or drop --prerelease) for the first non-beta release.
-      - name: Mark the release as a beta prerelease
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease --title "Familiar ${TAG#v} beta"
+          { printf '%s\n\n' "$top"; unzip -p "$RUNNER_TEMP/addon/Familiar-$TAG-forever.zip" Familiar/CHANGELOG.md; } > "$RUNNER_TEMP/addon/notes.md"
+      - name: Hash the files
+        id: files
+        run: |
+          cd "$RUNNER_TEMP/addon"
+          hash() { sha256sum < "$1" | cut -d' ' -f1; }
+          {
+            echo "zip-sha256=$(hash "Familiar-$TAG-forever.zip")"
+            echo "json-sha256=$(hash release.json)"
+            echo "notes-sha256=$(hash notes.md)"
+          } | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-addon
+          path: ${{ runner.temp }}/addon/
+          if-no-files-found: error
+          retention-days: 7
 
-  # The addon zip is useless without the companion, so also attach the whole app (what the README
-  # tells users to download) plus SHA256SUMS.txt for both. The app zip is prebuilt on Windows by
+  # The addon zip is useless without the companion, so the release also holds the whole app (what the
+  # README tells users to download). The app zip is prebuilt on Windows by
   # companion/scripts/prebuilt.mjs (the tagged tree plus dist/, production node_modules and the
-  # stock Electron binary), so players need no Node or npm. It is deliberately named FamiliarApp-*,
-  # which the addon verify step's Familiar-*.zip glob does not match. Re-running a tag replaces both
-  # files in place (--clobber).
+  # stock Electron binary), so players need no Node or npm.
   app:
-    needs: addon
-    permissions:
-      contents: write # uploads the app zip + SHA256SUMS.txt
+    needs: [plan, verify]
     runs-on: windows-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      zip-sha256: ${{ steps.files.outputs.zip-sha256 }}
     env:
-      TAG: ${{ github.ref_name }}
-    defaults:
-      run:
-        shell: bash
+      TAG: ${{ needs.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -122,8 +176,7 @@ jobs:
           cache: npm
           cache-dependency-path: companion/package-lock.json
       # npm ci without install hooks, Electron's binary (checked against its package's checksums),
-      # build, prune to production dependencies. Only this step and the next run package code;
-      # neither sees the token.
+      # build, prune to production dependencies.
       - name: Build the prebuilt app zip
         run: node companion/scripts/prebuilt.mjs build "$RUNNER_TEMP/dist/FamiliarApp-$TAG-windows.zip" "$GITHUB_SHA"
       # Extracts it to a temp folder, checks the required files, CRLF in Run Familiar.cmd and that
@@ -132,25 +185,113 @@ jobs:
       # npm (fetch-claude.cjs, sha512 against the lockfile), the self-test again and an SDK import.
       - name: Check the zip and self-test it without Node
         run: node companion/scripts/prebuilt.mjs check "$RUNNER_TEMP/dist/FamiliarApp-$TAG-windows.zip"
-      - name: Attach the app zip and SHA256SUMS.txt
+      - name: Hash the zip
+        id: files
+        run: echo "zip-sha256=$(sha256sum < "$RUNNER_TEMP/dist/FamiliarApp-$TAG-windows.zip" | cut -d' ' -f1)" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-app
+          path: ${{ runner.temp }}/dist/FamiliarApp-${{ needs.plan.outputs.tag }}-windows.zip
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0 # already a zip
+
+  # Everything that needs write access. No checkout, no npm, no repository scripts.
+  publish:
+    needs: [plan, addon, app]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # creates the release and uploads its files
+      id-token: write # signs the attestation as this workflow
+      attestations: write # stores the attestation
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-addon
+          path: ${{ runner.temp }}/addon
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-app
+          path: ${{ runner.temp }}/app
+      - name: Verify the files against the build jobs' hashes and write SHA256SUMS.txt
+        env:
+          ADDON_SHA256: ${{ needs.addon.outputs.zip-sha256 }}
+          JSON_SHA256: ${{ needs.addon.outputs.json-sha256 }}
+          NOTES_SHA256: ${{ needs.addon.outputs.notes-sha256 }}
+          APP_SHA256: ${{ needs.app.outputs.zip-sha256 }}
+        run: |
+          addon="Familiar-$TAG-forever.zip"
+          app="FamiliarApp-$TAG-windows.zip"
+          mkdir "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          mv "$RUNNER_TEMP/addon/$addon" "$RUNNER_TEMP/addon/release.json" "$RUNNER_TEMP/app/$app" .
+          printf '%s  %s\n' "$APP_SHA256" "$app" "$ADDON_SHA256" "$addon" > SHA256SUMS.txt
+          sha256sum --check --strict SHA256SUMS.txt
+          printf '%s  %s\n' "$JSON_SHA256" release.json "$NOTES_SHA256" "$RUNNER_TEMP/addon/notes.md" | sha256sum --check --strict
+          cat SHA256SUMS.txt
+      # Not SHA256SUMS.txt: the signed installer job adds a line to it later.
+      - name: Attest where the files were built
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release/*.zip
+            ${{ runner.temp }}/release/release.json
+      - name: Show what a tag would publish (dry run)
+        if: github.event_name != 'push'
+        run: |
+          {
+            echo "## Dry run: no release was created"
+            echo '```'
+            ls -l "$RUNNER_TEMP/release"
+            cat "$RUNNER_TEMP/release/SHA256SUMS.txt" "$RUNNER_TEMP/release/release.json"
+            echo '```'
+            cat "$RUNNER_TEMP/addon/notes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+      # A draft is visible only to maintainers. If an earlier attempt left one for this tag, it is
+      # filled again; a published release is never changed.
+      # Beta: version strings stay plain (0.1.0); "beta" lives only in the release title.
+      # Drop --prerelease and " beta" for the first non-beta release.
+      - name: Create a draft release with every file
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          out="$RUNNER_TEMP/dist"
-          app="FamiliarApp-$TAG-windows.zip"
-          fail() { echo "::error::$1"; exit 1; }
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$out" --pattern 'Familiar-*.zip'
-          shopt -s nullglob
-          addon=("$out"/Familiar-*.zip)
-          [ "${#addon[@]}" -eq 1 ] || fail "expected exactly one Familiar-*.zip asset, found ${#addon[@]}"
-          (cd "$out" && sha256sum "$app" "$(basename "${addon[0]}")" > SHA256SUMS.txt)
-          cat "$out/SHA256SUMS.txt"
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$out/$app" "$out/SHA256SUMS.txt"
+          state=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.tag_name == env.TAG) | if .draft then "draft" else "published" end')
+          about=(--prerelease --title "Familiar ${TAG#v} beta" --notes-file "$RUNNER_TEMP/addon/notes.md")
+          case "$state" in
+            '') gh release create "$TAG" --draft --verify-tag "${about[@]}" "$RUNNER_TEMP"/release/* ;;
+            draft)
+              gh release edit "$TAG" "${about[@]}"
+              gh release upload "$TAG" --clobber "$RUNNER_TEMP"/release/*
+              ;;
+            *)
+              echo "::error::$TAG already has a published release (or several releases); nothing was changed"
+              exit 1
+              ;;
+          esac
+      - name: Check the draft's files and publish it
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          id=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.tag_name == env.TAG and .draft) | .id')
+          [[ $id =~ ^[0-9]+$ ]] || { echo "::error::expected one draft release for $TAG, found: ${id:-none}"; exit 1; }
+          cd "$RUNNER_TEMP/release"
+          sha256sum -- * | sed 's/^/sha256:/' | sort > "$RUNNER_TEMP/want"
+          gh api "repos/$GH_REPO/releases/$id" --jq '.assets[] | "\(.digest)  \(.name)"' | sort > "$RUNNER_TEMP/have"
+          diff "$RUNNER_TEMP/want" "$RUNNER_TEMP/have" || { echo "::error::the draft's files differ from the built ones; it stays a draft"; exit 1; }
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false --jq .html_url
 
-  # The Windows installer (installer.yml): packaged and self-tested always; signed and added to this
-  # release only when SIGNING_READY is true, after the app job has written SHA256SUMS.txt.
+  # The Windows installer (installer.yml): packaged and self-tested always; signed only when
+  # SIGNING_READY is true, and then added to this release (tags only). It runs after publish, which
+  # writes the SHA256SUMS.txt it adds its line to.
   installer:
-    needs: verify
+    needs: publish
     uses: ./.github/workflows/installer.yml
     permissions:
       contents: write # gh release upload (signed job only)

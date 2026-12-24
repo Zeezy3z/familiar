@@ -398,7 +398,9 @@ Blizzard can change its rules or disable any add-on. Use at your own discretion.
   anyway and **Familiars** has **Retry**.
 * **Checking a download:** compare `Get-FileHash .\<file> -Algorithm SHA256` with the line for that
   file in `SHA256SUMS.txt` on the release page. `Familiar-v<version>-forever.zip` there is the addon
-  alone, for addon managers; it does nothing without the app.
+  alone, for addon managers; it does nothing without the app. Releases after v0.6.0 can also be
+  checked with the GitHub CLI: `gh attestation verify <file> --repo Zeezy3z/familiar --source-ref
+  refs/tags/v<version>` shows that it was built here from that tag.
 * **Finding WoW:** Familiar uses the running game's folder, otherwise `wowRoot` / `wowFlavor`, and
   links the addon into `<WoW>\_forever_\Interface\AddOns\Familiar` (plus `FamiliarSync`). The
   Familiar folder must not be in OneDrive, a synced folder or a network drive.

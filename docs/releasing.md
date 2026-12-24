@@ -4,9 +4,29 @@ A `v*` tag push runs [`release.yml`](../.github/workflows/release.yml). It first
 job ([`windows.yml`](../.github/workflows/windows.yml): typecheck, tests, build, the same job pull
 requests run); every publishing job needs it, so a tag that fails it publishes nothing. Then it
 packages the addon with the [BigWigs packager](https://github.com/BigWigsMods/packager) (pinned by
-commit) and publishes a GitHub release, builds the prebuilt app zip on Windows and attaches it, and
-calls [`installer.yml`](../.github/workflows/installer.yml) (below). Configuration:
+commit), builds the prebuilt app zip on Windows, publishes both as one GitHub release, and calls
+[`installer.yml`](../.github/workflows/installer.yml) (below). Configuration:
 [`.pkgmeta`](../.pkgmeta).
+
+The jobs that build have read-only access and hand their files on as workflow artifacts, with each
+file's SHA-256 as a job output. The `publish` job has the write access and runs no npm and no
+repository scripts: it checks the files against those hashes, writes `SHA256SUMS.txt`, attests the
+files (see [Checksums and attestations](#checksums-and-attestations)), creates a draft release
+holding all of them, compares the draft's files with the built ones, and publishes it as the last step.
+
+## Dry run
+
+Start `release.yml` by hand from a branch (Actions → Addon release → Run workflow, or
+`gh workflow run release.yml --ref main`). Every manual run is a dry run: it does everything above
+except the two steps that create and publish the release, and shows the files, hashes and notes in
+the `publish` job's summary. The files are named after `git describe`, for example
+`Familiar-v0.6.0-39-g2bfa69a-forever.zip`, and stay as artifacts for 7 days. Things to know:
+
+* It attests its files too, so GitHub keeps a public attestation for them, naming the branch.
+* It also calls `installer.yml`, which uploads nothing from a branch (with `SIGNING_READY` it signs).
+* A dry run started from a tag is refused.
+* On `main`, don't merge while it runs: the verify job shares its concurrency group with the push to
+  `main`, and the newer run cancels the older one.
 
 ## Cut a release
 
@@ -24,15 +44,18 @@ calls [`installer.yml`](../.github/workflows/installer.yml) (below). Configurati
    ```
 
 The workflow fails before publishing anything if the verify job fails or the tag, the TOC and
-`package.json` disagree. A rerun of the same tag updates the existing release in place. Open the
-release afterwards and check that all four files are there.
+`package.json` disagree. If it fails before the last `publish` step, there is at most a draft: use
+**Re-run failed jobs**, which fills the same draft again. A published release is never changed: a
+rerun of its `publish` job stops with an error. Open the release afterwards and check that all four
+files are there.
 
 ## What the release contains
 
 * `Familiar-vX.Y.Z-forever.zip`: the addon. One root folder, `Familiar/`, holding `Familiar.toc`,
-  the Lua/XML files and `LICENSE`. The workflow downloads it again and fails unless that holds.
-* `release.json`: packager metadata (file name, flavor `forever`, Interface numbers) that addon
-  managers read.
+  the Lua/XML files and `LICENSE`. The workflow fails unless that holds.
+* `release.json`: metadata (file name, flavor `forever`, Interface numbers) that addon managers
+  read. The packager writes it only when it uploads, and here it runs with `-d` (no upload), so
+  `release.yml` writes the same file from the zip's `Familiar.toc`.
 * `FamiliarApp-vX.Y.Z-windows.zip`: the app users download, prebuilt so it runs without Node or
   npm (about 150 MB, 355 MB unpacked). Root folder `Familiar/` with the repository layout, as
   `git archive` exports the tag, plus `companion/dist/`, the production `companion/node_modules/`
@@ -66,15 +89,13 @@ release afterwards and check that all four files are there.
   `Familiar-`: the addon zip check expects exactly one `Familiar-*.zip`. To build and check one
   locally on Windows (Node 24): `node companion/scripts/prebuilt.mjs build <out>.zip`, then
   `... check <out>.zip`; `build` packs the committed `HEAD`, not uncommitted changes.
-* `SHA256SUMS.txt`: SHA-256 of the app zip and the addon zip, written by the workflow after it
-  re-downloads the addon zip. Re-running a tag (or just its failed app job) replaces both files.
+* `SHA256SUMS.txt`: SHA-256 of the app zip and the addon zip, written by the `publish` job.
 * GitHub's automatic "Source code (zip)": not the supported download; the README points to the
   `FamiliarApp` zip.
 * Notes: [`release-body.md`](release-body.md) (the GIF, `docs/media/familiar.gif`, or else
   `approval.png` when the tag has one; "Familiar in one minute"; the downloads), then the commit log
-  since the previous tag. The workflow fills in the tag, version and repository and keeps the
-  block between `<!-- release-body -->` markers, so a rerun replaces it. Edit the notes by hand
-  afterwards as usual. While Familiar is in beta the workflow marks the release as a prerelease
+  since the previous tag. The workflow fills in the tag, version and repository. Edit the
+  notes by hand afterwards as usual. While Familiar is in beta the workflow marks the release as a prerelease
   titled `Familiar X.Y.Z beta`. GitHub's `/releases/latest` (page and API) skips prereleases, so
   the in-app "Check for updates" (`companion/src/main/update.ts`) reads the releases list and
   takes the highest non-draft version.
@@ -89,19 +110,17 @@ managers skip prereleases unless a beta channel is selected. Manual install: unz
 
 ## CurseForge and Wago (later)
 
-Uploads to a site are skipped while its token or project ID is missing, so the GitHub release keeps
-working on its own.
+The packager runs with `-d`, so it uploads nowhere. Uploading to these sites needs a step of its own.
 
 1. Create the projects (moderation takes days). Say on both pages that the addon requires the
    Familiar companion app.
 2. Add to `Familiar.toc`: `## X-Curse-Project-ID: <numeric id>` and `## X-Wago-ID: <Wago id>`.
-3. Add repository secrets `CF_API_TOKEN` and `WAGO_API_TOKEN`, and pass them in the packager step's
-   `env` in `release.yml`.
+3. Add repository secrets `CF_API_TOKEN` and `WAGO_API_TOKEN`, and a job in `release.yml` that
+   uploads the built zip after `publish`.
 
-The packager marks a CurseForge/Wago file beta only if the tag contains `beta`, so a plain `vX.Y.Z`
-tag uploads as a release. WoWInterface does not support WoW: Forever yet.
+WoWInterface does not support WoW: Forever yet.
 
-## Checksums
+## Checksums and attestations
 
 `SHA256SUMS.txt` (above) is the checksum list the README sends users to. GitHub also computes a
 SHA-256 digest for every uploaded release asset and shows it next to the asset on the release page
@@ -109,10 +128,21 @@ SHA-256 digest for every uploaded release asset and shows it next to the asset o
 `sha256sum` (or `Get-FileHash` on Windows). The automatic source archive is not an uploaded asset
 and has no published digest.
 
+From the first release after v0.6.0, the app zip, the addon zip and `release.json` also carry a build
+provenance attestation: a signed record of the workflow, commit and tag that built them. Check a
+download with the [GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify FamiliarApp-vX.Y.Z-windows.zip --repo Zeezy3z/familiar --source-ref refs/tags/vX.Y.Z
+```
+
+`--source-ref` makes sure the file came from that tag and not from a dry run. `SHA256SUMS.txt` and
+the installer are not attested: the installer job adds a line to the first and signs the second.
+
 ## Signed installer
 
 [`installer.yml`](../.github/workflows/installer.yml) runs for every `v*` tag (called by
-`release.yml` once the verify job passed) and on manual dispatch. It always packages the companion (`companion/electron-builder.yml`), checks the result with
+`release.yml` once the release is published) and on manual dispatch. It always packages the companion (`companion/electron-builder.yml`), checks the result with
 [`companion/scripts/installer-check.mjs`](../companion/scripts/installer-check.mjs) and runs
 `Familiar.exe --self-test` on it, but publishes nothing unsigned. It builds, signs and uploads the
 per-user NSIS installer only when the repository variable `SIGNING_READY` is `true`. Signing uses
@@ -164,9 +194,8 @@ To turn it on:
    set `SIGNING_READY` to `true`. A manual run signs and verifies but uploads nothing; the next
    tag adds `Familiar-Setup-X.Y.Z.exe`, its `.blockmap`, `latest.yml` and a `SHA256SUMS.txt` line.
 
-The signed job waits for the app job to write `SHA256SUMS.txt`, then adds its line. If you re-run
-only the app job for a tag, it rewrites `SHA256SUMS.txt` without the installer line, so re-run the
-installer's signed job afterwards (re-running all jobs does both).
+It runs after the `publish` job, which writes `SHA256SUMS.txt`; the signed job then adds its line and
+its files to the published release. If it fails, re-run just that job.
 
 Local unsigned build, for testing only (never publish its output): from `companion/`, run
 `npm run build`, then `npx electron-builder --win --dir`, then
