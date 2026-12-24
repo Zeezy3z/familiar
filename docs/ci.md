@@ -4,17 +4,20 @@ Validate locally first; do not use repeated pushes as a test loop. The workflows
 executable source of truth:
 
 - [`windows.yml`](../.github/workflows/windows.yml), the one authoritative check: typecheck,
-  tests (including the README media check) and build on Windows, for pull requests touching
-  `companion/`, `addon/` or `Run Familiar.cmd`, once more on the push to `main` (the merged tree),
-  and called by `release.yml` for every `v*` tag before anything is published.
+  tests (including the README media check) and build on Ubuntu, then the tests again on Windows
+  plus building and checking the app zip there. It runs for pull requests touching `companion/`,
+  `addon/`, `Run Familiar.cmd` or the workflow itself, once more on the push to `main` (the merged
+  tree), and is called by `release.yml` for every `v*` tag before anything is published (on a tag
+  `release.yml` builds the zip instead).
 - [`glass-preview.yml`](../.github/workflows/glass-preview.yml): build plus the browser journeys
   and media render, only on pull requests touching the Glass, the control panel or their preview
   scripts. It does not repeat typecheck or tests.
 - [`docs.yml`](../.github/workflows/docs.yml): only the README media test, for changes to
   `README.md` or `docs/media/`, which `windows.yml` does not run for.
 - `release.yml` and `installer.yml`: see [releasing.md](releasing.md).
-- Dependabot opens at most one grouped npm pull request and one grouped actions pull request a
-  week. Actions stay pinned by commit SHA and workflows default to `contents: read`.
+- Dependabot runs weekly: one grouped pull request for npm minor and patch updates, a separate one
+  for each npm major (at most three npm pull requests open at once), and one grouped pull request
+  for actions. Actions stay pinned by commit SHA and workflows default to `contents: read`.
 
 ## Before a push
 
@@ -38,7 +41,7 @@ If you changed what ships in the release download (`Run Familiar.cmd`, `boot.cjs
 `self-test.cjs`, `scripts/prebuilt.mjs`, dependencies), commit, then also build and check it on
 Windows: `node scripts/prebuilt.mjs build <scratch>\FamiliarApp-test-windows.zip` and
 `node scripts/prebuilt.mjs check <same zip>`. The Windows verify workflow does the same on pull
-requests and manual runs (not on pushes) and keeps the zip as an artifact for 3 days.
+requests, pushes to `main` and manual runs, and keeps the zip as an artifact for 3 days.
 
 For documentation-only edits, check links and documented commands against their actual
 definitions. Only `README.md` and `docs/media/` changes run a check (`docs.yml`); other docs

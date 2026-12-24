@@ -1,7 +1,8 @@
 name: Windows verify
 # The one authoritative check: typecheck, tests (including addon API conformance, Lua<->TS codec
-# parity and the README media check) and build. Runs on pull requests, once more on the merge to
-# main (the integrated tree), and is called by release.yml for a v* tag before anything is published.
+# parity and the README media check) and build, then the tests again and the app zip on Windows.
+# Runs on pull requests, once more on the merge to main (the integrated tree), and is called by
+# release.yml for a v* tag before anything is published.
 on:
   # addon/** too: npm test runs the addon API-conformance and Lua<->TS codec parity checks.
   # Never pull_request_target: PR code must not run with repository privileges.
@@ -58,10 +59,9 @@ jobs:
 
   package-windows:
     name: Windows tests and packaging
-    # Runs on pushes to main, release tags (workflow_call from release.yml), and manual dispatch.
-    # Pull requests stay on fast 1x ubuntu-latest verify above to avoid 2x Windows billing per push.
+    # Runs on every trigger above, pull requests included, once the faster Ubuntu job has passed.
+    # It runs the pull request's own code, so it gets no secrets and only contents: read.
     needs: verify
-    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -73,7 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -84,7 +84,7 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Windows-specific tests
         run: npm test
-      # Build, check, and upload the prebuilt app zip on pushes to main and manual runs.
+      # Build, check, and upload the prebuilt app zip on pull requests, pushes to main and manual runs.
       # Tag runs (release.yml) build and attach the real release zip in release.yml's app job.
       - name: Build the prebuilt app zip
         if: "!startsWith(github.ref, 'refs/tags/')"
@@ -96,7 +96,7 @@ jobs:
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: FamiliarApp-${{ github.sha }}-windows
+          name: FamiliarApp-${{ github.event.pull_request.head.sha || github.sha }}-windows
           path: ${{ runner.temp }}/app/FamiliarApp-check-windows.zip
           if-no-files-found: error
           retention-days: 3
