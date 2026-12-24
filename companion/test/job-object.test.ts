@@ -118,8 +118,7 @@ describe("Win32 Job Object struct layout and constants", () => {
     }
   });
 
-  it("coexists cleanly with win32.ts without duplicate koffi type registration errors", async () => {
-    if (!isWin) return;
+  it.skipIf(!isWin)("coexists cleanly with win32.ts without duplicate koffi type registration errors", async () => {
     // win32.ts registers global koffi type names ("HANDLE", "HWND", ...); job-object.ts must not collide.
     const win32 = await import("../src/main/win32");
     expect(typeof win32.hwndKey).toBe("function");

@@ -1,8 +1,8 @@
 # Releasing
 
 A `v*` tag push runs [`release.yml`](../.github/workflows/release.yml). It first runs the verify
-job ([`windows.yml`](../.github/workflows/windows.yml): typecheck, tests, build, the same job pull
-requests run); every publishing job needs it, so a tag that fails it publishes nothing. Then it
+job ([`windows.yml`](../.github/workflows/windows.yml): typecheck, tests, build, then the tests on
+Windows, the same checks pull requests run); every publishing job needs it, so a tag that fails it publishes nothing. Then it
 packages the addon with the [BigWigs packager](https://github.com/BigWigsMods/packager) (pinned by
 commit) and publishes a GitHub release, builds the prebuilt app zip on Windows and attaches it, and
 calls [`installer.yml`](../.github/workflows/installer.yml) (below). Configuration:
