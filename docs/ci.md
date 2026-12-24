@@ -15,8 +15,9 @@ executable source of truth:
 - [`docs.yml`](../.github/workflows/docs.yml): only the README media test, for changes to
   `README.md` or `docs/media/`, which `windows.yml` does not run for.
 - `release.yml` and `installer.yml`: see [releasing.md](releasing.md).
-- Dependabot opens at most one grouped npm pull request and one grouped actions pull request a
-  week. Actions stay pinned by commit SHA and workflows default to `contents: read`.
+- Dependabot runs weekly: one grouped pull request for npm minor and patch updates, a separate one
+  for each npm major (at most three npm pull requests open at once), and one grouped pull request
+  for actions. Actions stay pinned by commit SHA and workflows default to `contents: read`.
 
 ## Before a push
 
