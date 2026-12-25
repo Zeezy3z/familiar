@@ -196,6 +196,60 @@ describe("splitStreamingMarkdown", () => {
     expect(sReopened.openFence).toBeDefined();
     expect(normalizeOpenFenceBody("```js\na\n```x".slice(sReopened.openFence!.bodyStart))).toBe("a\n```x");
   });
+
+  it("a reply streamed in chunks of any size paints what one full render paints: fences, nested fences, lists, tables", () => {
+    // The Glass's own code renderer shape: the block's text exactly as Marked read it.
+    const codeHtml = (text: string) => `<pre class="code"><code>${text.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</code></pre>`;
+    const marked = new Marked({ gfm: true, breaks: true, renderer: { code: ({ text }) => codeHtml(text) } });
+    const html = (src: string) => marked.parse(src, { async: false });
+    const replies = {
+      "open fence ending in blank lines": "Intro\n\n```\nconst a = 1;\n\n\n",
+      "open fence ending in one newline": "```\na\n\nb\n",
+      "open fence mid-line": "```\na\n\nb",
+      "open fence of blank lines only": "```\n\n\n",
+      "closed fence with a blank last line": "Intro\n\n```\na < b\n\n```\n\nDone",
+      "open tilde fence, CRLF": "~~~\r\none\r\n\r\ntwo\r\n\r\n",
+      "fence inside a longer fence": "Intro\n\n````\n```ts\nconst a = 1;\n\n```\n\n````\n\nDone",
+      "open longer fence holding a closed one": "````\n```ts\nconst a = 1;\n```\n\n",
+      "tilde fence holding backticks": "~~~\n```\na\n\n~~~\n\nDone",
+      "nested lists": "Steps:\n\n- one\n  - two\n    1. three\n- [x] four\n\nDone",
+      "fence inside a list item": "1. Run\n\n   ```sh\n   npm test\n\n   ```\n2. Read\n\nDone",
+      "open fence inside a list item": "- Run\n\n  ```sh\n  npm test\n\n",
+      "table": "Intro\n\n| a | b |\n| --- | :-: |\n| 1 | `x` |\n| 2 | **y** |\n\nDone",
+      "table then an open fence": "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n```\nx\n\n",
+    };
+    for (const [name, reply] of Object.entries(replies)) {
+      for (let size = 1; size <= reply.length; size++) {
+        // The steps overlay.ts takes: finalized blocks are appended once, an open fence grows literally, the rest is re-rendered.
+        const splitter = new StreamingMarkdownSplitter();
+        let stable = "", stableHtml = "", painted = "";
+        let fence: { bodyStart: number; buf: OpenFenceBuffer; text: string } | undefined;
+        for (let end = Math.min(size, reply.length); ; end = Math.min(end + size, reply.length)) {
+          const text = reply.slice(0, end);
+          const split = splitter.update(text);
+          expect(split.stable.startsWith(stable)).toBe(true);
+          if (split.stable.length > stable.length) {
+            stableHtml += html(split.stable.slice(stable.length));
+            stable = split.stable;
+            fence = undefined;
+          }
+          if (split.openFence) {
+            if (fence?.bodyStart !== split.openFence.bodyStart) {
+              fence = { bodyStart: split.openFence.bodyStart, buf: new OpenFenceBuffer(), text: "" };
+              fence.buf.reset(fence.bodyStart);
+            }
+            fence.text += fence.buf.consume(text);
+            painted = stableHtml + codeHtml(fence.text);
+          } else {
+            fence = undefined;
+            painted = stableHtml + html(split.tail);
+          }
+          if (end === reply.length) break;
+        }
+        expect(painted, `${name}, chunks of ${size}`).toBe(html(reply));
+      }
+    }
+  });
 });
 
 describe("ByteLruCache", () => {
