@@ -34,7 +34,7 @@ jobs:
         run: |
           echo "::error::start a dry run from a branch, not from $GITHUB_REF"
           exit 1
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # full history + tags, for git describe
           persist-credentials: false
@@ -76,13 +76,13 @@ jobs:
     env:
       TAG: ${{ needs.plan.outputs.tag }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # full history + tags: the packager builds the changelog since the previous tag
           persist-credentials: false
       # -d: package only, upload nowhere (GitHub, CurseForge, Wago). WoWInterface does not support
       # WoW: Forever.
-      - uses: BigWigsMods/packager@e50a250f8705041e40f2fa1ddcb280a686d65aa0 # v2.6.1
+      - uses: BigWigsMods/packager@01e8631a69c69d7654c788d152630d5fed9e3812 # v2.7.0
         with:
           args: -d
         env:
@@ -145,7 +145,7 @@ jobs:
             echo "json-sha256=$(hash release.json)"
             echo "notes-sha256=$(hash notes.md)"
           } | tee -a "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-addon
           path: ${{ runner.temp }}/addon/
@@ -167,10 +167,10 @@ jobs:
     env:
       TAG: ${{ needs.plan.outputs.tag }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: npm
@@ -188,7 +188,7 @@ jobs:
       - name: Hash the zip
         id: files
         run: echo "zip-sha256=$(sha256sum < "$RUNNER_TEMP/dist/FamiliarApp-$TAG-windows.zip" | cut -d' ' -f1)" | tee -a "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-app
           path: ${{ runner.temp }}/dist/FamiliarApp-${{ needs.plan.outputs.tag }}-windows.zip
@@ -208,11 +208,11 @@ jobs:
     env:
       TAG: ${{ needs.plan.outputs.tag }}
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-addon
           path: ${{ runner.temp }}/addon
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-app
           path: ${{ runner.temp }}/app
@@ -234,7 +234,7 @@ jobs:
           cat SHA256SUMS.txt
       # Not SHA256SUMS.txt: installer.yml adds a line to it later.
       - name: Attest where the files were built
-        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             ${{ runner.temp }}/release/*.zip
