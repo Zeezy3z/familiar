@@ -252,8 +252,7 @@ describe("killProcessTree (taskkill /T /F fallback)", () => {
     expect(killPosix).toHaveBeenCalledWith("SIGTERM");
   });
 
-  it("terminates a real nested parent + grandchild process tree on Windows via taskkill /T /F", async () => {
-    if (!isWin) return;
+  it.skipIf(!isWin)("terminates a real nested parent + grandchild process tree on Windows via taskkill /T /F", async () => {
     const childScript =
       "const { spawn } = require('node:child_process');" +
       "const g = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true });" +
@@ -342,8 +341,7 @@ describe("Agent backend supervisor wiring", () => {
     await backend.shutdown();
   });
 
-  it("AcpBackend attaches spawned child PID (including .cmd shims) to the supervisor and kills tree on shutdown", async () => {
-    if (!isWin) return;
+  it.skipIf(!isWin)("AcpBackend attaches spawned child PID (including .cmd shims) to the supervisor and kills tree on shutdown", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "familiar-acp-job-"));
     cleanupDirs.push(dir);
     // A tiny .cmd shim that launches a sleeping node child and writes its PID to a file —
@@ -395,8 +393,7 @@ describe("Agent backend supervisor wiring", () => {
 });
 
 describe("Live Windows Job Object integration", () => {
-  it("terminates both parent AND nested grandchild PIDs immediately with zero orphans when closed", async () => {
-    if (!isWin) return;
+  it.skipIf(!isWin)("terminates both parent AND nested grandchild PIDs immediately with zero orphans when closed", async () => {
     const logs: string[] = [];
     const job = new ProcessJobObject({ log: (s) => logs.push(s) });
     expect(job.active).toBe(true);
