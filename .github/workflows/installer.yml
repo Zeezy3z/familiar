@@ -3,8 +3,11 @@ name: Windows installer
 # * package: always. Builds release/win-unpacked, checks it holds no Anthropic Claude package (the
 #   installed app downloads Claude Code on first run) and runs its --self-test. Publishes nothing.
 # * signed: only when the repository variable SIGNING_READY is 'true'. Builds the NSIS installer,
-#   signs it with Azure Artifact Signing, verifies the signatures and, for a v* tag, adds the
-#   installer to that tag's GitHub release (created by release.yml).
+#   signs it with Azure Artifact Signing and verifies the signatures. electron-builder signs while it
+#   packages (Familiar.exe, then the uninstaller, then the installer around them), so this job has
+#   the signing identity; it cannot write to the repository.
+# * publish: only after signed, for a v* tag. Adds the installer to that tag's GitHub release
+#   (created by release.yml).
 # An unsigned installer is never published: a new unsigned exe that captures the screen, polls mouse
 # buttons and registers a Run key is what antivirus and SmartScreen flag. Setup: docs/releasing.md,
 # "Signed installer".
@@ -65,13 +68,17 @@ jobs:
     needs: package
     if: vars.SIGNING_READY == 'true'
     runs-on: windows-latest
-    timeout-minutes: 60 # includes waiting for release.yml to create the release
+    timeout-minutes: 30
     # The Azure federated credential trusts this environment (subject
     # repo:<owner>/<repo>:environment:signing); restrict it to v* tags in the repository settings.
     environment: signing
     permissions:
-      contents: write # gh release upload
+      contents: read
       id-token: write # GitHub OIDC token for azure/login; no long-lived Azure secret
+    outputs:
+      exe-sha256: ${{ steps.files.outputs.exe-sha256 }}
+      blockmap-sha256: ${{ steps.files.outputs.blockmap-sha256 }}
+      yml-sha256: ${{ steps.files.outputs.yml-sha256 }}
     defaults:
       run:
         working-directory: companion
@@ -116,7 +123,7 @@ jobs:
       #   2. build the installer from the signed folder (electron-builder --win nsis --prepackaged
       #      <signed win-unpacked> --publish never) and submit Familiar-Setup-*.exe the same way.
       #      The uninstaller NSIS generates in step 2 is not signed on that route.
-      # Keep the package check, self-test, verification and upload steps; SIGNING_PUBLISHER becomes the CN of
+      # Keep the package check, self-test, verification and hand-over steps; SIGNING_PUBLISHER becomes the CN of
       # SignPath's certificate.
       - name: Azure sign-in (OIDC)
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
@@ -159,10 +166,60 @@ jobs:
             "${f}: $n"
           }
 
-      - name: Add the installer to the release
+      - name: Hash the files
         if: startsWith(github.ref, 'refs/tags/v')
+        id: files
+        run: |
+          exe="Familiar-Setup-${GITHUB_REF_NAME#v}.exe"
+          cd release
+          hash() { sha256sum < "$1" | cut -d' ' -f1; }
+          {
+            echo "exe-sha256=$(hash "$exe")"
+            echo "blockmap-sha256=$(hash "$exe.blockmap")"
+            echo "yml-sha256=$(hash latest.yml)"
+          } | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: signed-installer
+          path: |
+            companion/release/Familiar-Setup-*.exe
+            companion/release/Familiar-Setup-*.exe.blockmap
+            companion/release/latest.yml
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0 # already compressed
+
+  # The only job that can write to the release. No checkout, no npm, no repository scripts.
+  # Skipped whenever signed is.
+  publish:
+    needs: signed
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50 # includes waiting for release.yml to create the release
+    permissions:
+      contents: write # gh release upload
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: signed-installer
+          path: ${{ runner.temp }}/installer
+      - name: Verify the files against the signed job's hashes
+        env:
+          EXE_SHA256: ${{ needs.signed.outputs.exe-sha256 }}
+          BLOCKMAP_SHA256: ${{ needs.signed.outputs.blockmap-sha256 }}
+          YML_SHA256: ${{ needs.signed.outputs.yml-sha256 }}
+        run: |
+          exe="Familiar-Setup-${GITHUB_REF_NAME#v}.exe"
+          cd "$RUNNER_TEMP/installer"
+          printf '%s  %s\n' "$EXE_SHA256" "$exe" "$BLOCKMAP_SHA256" "$exe.blockmap" "$YML_SHA256" latest.yml | sha256sum --check --strict
+      - name: Add the installer to the release
         env:
           GH_TOKEN: ${{ github.token }}
+          EXE_SHA256: ${{ needs.signed.outputs.exe-sha256 }}
         run: |
           TAG="$GITHUB_REF_NAME"
           V="${TAG#v}"
@@ -174,12 +231,11 @@ jobs:
             [ "$i" -lt 120 ] || { echo "::error::release $TAG has no SHA256SUMS.txt; did release.yml succeed?"; exit 1; }
             sleep 20
           done
-          cd release
+          cd "$RUNNER_TEMP/installer"
           rm -f SHA256SUMS.txt
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt
           grep -v '[ *]Familiar-Setup-' SHA256SUMS.txt > sums.new || true # a rerun replaces our line
-          # Same "hash  name" format as release.yml (Git Bash's sha256sum would write "hash *name").
-          echo "$(sha256sum < "$EXE" | cut -d' ' -f1)  $EXE" >> sums.new
+          echo "$EXE_SHA256  $EXE" >> sums.new # same "hash  name" format as release.yml
           mv sums.new SHA256SUMS.txt
           cat SHA256SUMS.txt
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$EXE" "$EXE.blockmap" latest.yml SHA256SUMS.txt

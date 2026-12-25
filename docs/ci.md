@@ -5,10 +5,10 @@ executable source of truth:
 
 - [`windows.yml`](../.github/workflows/windows.yml), the one authoritative check: typecheck,
   tests (including the README media check) and build on Ubuntu, then the tests again on Windows
-  plus building and checking the app zip there. It runs for pull requests touching `companion/`,
-  `addon/`, `Run Familiar.cmd` or the workflow itself, once more on the push to `main` (the merged
-  tree), and is called by `release.yml` for every `v*` tag before anything is published (on a tag
-  `release.yml` builds the zip instead).
+  plus building and checking the app zip and an unsigned installer (never uploaded) there. It runs
+  for pull requests touching `companion/`, `addon/`, `Run Familiar.cmd` or the workflow itself,
+  once more on the push to `main` (the merged tree), and is called by `release.yml` for every `v*` tag before anything is published (on a tag
+  `release.yml` and `installer.yml` build those instead).
 - [`glass-preview.yml`](../.github/workflows/glass-preview.yml): build plus the browser journeys
   and media render, only on pull requests touching the Glass, the control panel or their preview
   scripts. It does not repeat typecheck or tests.

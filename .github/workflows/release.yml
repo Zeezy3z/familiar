@@ -232,7 +232,7 @@ jobs:
           sha256sum --check --strict SHA256SUMS.txt
           printf '%s  %s\n' "$JSON_SHA256" release.json "$NOTES_SHA256" "$RUNNER_TEMP/addon/notes.md" | sha256sum --check --strict
           cat SHA256SUMS.txt
-      # Not SHA256SUMS.txt: the signed installer job adds a line to it later.
+      # Not SHA256SUMS.txt: installer.yml adds a line to it later.
       - name: Attest where the files were built
         uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
         with:
@@ -294,8 +294,8 @@ jobs:
     needs: publish
     uses: ./.github/workflows/installer.yml
     permissions:
-      contents: write # gh release upload (signed job only)
-      id-token: write # GitHub OIDC token for azure/login (signed job only)
+      contents: write # gh release upload (its publish job only)
+      id-token: write # GitHub OIDC token for azure/login (its signed job only)
     secrets:
       AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
