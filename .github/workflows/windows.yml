@@ -1,6 +1,7 @@
 name: Windows verify
 # The one authoritative check: typecheck, tests (including addon API conformance, Lua<->TS codec
-# parity and the README media check) and build, then the tests again and the app zip on Windows.
+# parity and the README media check) and build, then the tests again, the app zip and an unsigned
+# installer on Windows.
 # Runs on pull requests, once more on the merge to main (the integrated tree), and is called by
 # release.yml for a v* tag before anything is published.
 on:
@@ -101,3 +102,17 @@ jobs:
           if-no-files-found: error
           retention-days: 3
           compression-level: 0 # already a zip
+      # The NSIS installer, unsigned and never uploaded: the packaging installer.yml's signed job
+      # does, with its signing hook only logging the files it would sign. Tags: installer.yml.
+      - name: Build the unsigned installer
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        env:
+          FAMILIAR_SIGN_DRY_RUN: '1'
+        run: npm run dist -- -c.win.signtoolOptions.sign=./build/sign.cjs
+      - name: Check the installer's files and self-test the packaged app
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        run: |
+          v=$(node -p "require('./package.json').version")
+          ls -l "release/Familiar-Setup-$v.exe" "release/Familiar-Setup-$v.exe.blockmap" release/latest.yml
+          node scripts/installer-check.mjs release/win-unpacked
+          release/win-unpacked/Familiar.exe --self-test
