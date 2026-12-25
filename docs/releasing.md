@@ -137,7 +137,7 @@ gh attestation verify FamiliarApp-vX.Y.Z-windows.zip --repo Zeezy3z/familiar --s
 ```
 
 `--source-ref` makes sure the file came from that tag and not from a dry run. `SHA256SUMS.txt` and
-the installer are not attested: the installer job adds a line to the first and signs the second.
+the installer are not attested: `installer.yml` adds a line to the first and signs the second.
 
 ## Signed installer
 
@@ -148,7 +148,10 @@ the installer are not attested: the installer job adds a line to the first and s
 per-user NSIS installer only when the repository variable `SIGNING_READY` is `true`. Signing uses
 Azure Artifact Signing through GitHub OIDC, so there is no Azure secret key.
 `companion/build/sign.cjs` signs every file electron-builder hands it and refuses any Claude Agent
-SDK file. The job then checks the signatures of `Familiar.exe` and the installer.
+SDK file. The job then checks the signatures of `Familiar.exe` and the installer. It has the signing
+identity but read-only repository access, because electron-builder signs while it packages; on a tag
+it hands the files and their SHA-256 to a `publish` job, which has the write access and runs no npm
+and no repository scripts.
 
 Like the app zip, the installer carries no Anthropic code. `electron-builder.yml` leaves out the
 Claude Agent SDK and its Claude Code binary package; the SDK's open-source dependencies stay. The
@@ -157,7 +160,7 @@ version, registry URL and sha512 of both win32-x64 packages), and it ships insid
 `fetch-claude.cjs`. On first run the installed app downloads exactly those versions from
 `https://registry.npmjs.org` into `%LOCALAPPDATA%\Familiar\claude`, checks each against its sha512
 and moves them into place only once both are checked (`fetchClaude({ root, pins })`, in the app,
-with progress and **Retry** in the Familiars card). Both jobs fail unless:
+with progress and **Retry** in the Familiars card). The `package` and `signed` jobs fail unless:
 
 * `installer-check.mjs release/win-unpacked` finds no `@anthropic-ai/claude-agent-sdk*` folder
   and no `claude`/`claude.exe` anywhere under `release/win-unpacked`, neither as files nor inside
@@ -194,8 +197,9 @@ To turn it on:
    set `SIGNING_READY` to `true`. A manual run signs and verifies but uploads nothing; the next
    tag adds `Familiar-Setup-X.Y.Z.exe`, its `.blockmap`, `latest.yml` and a `SHA256SUMS.txt` line.
 
-It runs after the `publish` job, which writes `SHA256SUMS.txt`; the signed job then adds its line and
-its files to the published release. If it fails, re-run just that job.
+It runs after `release.yml`'s `publish` job, which writes `SHA256SUMS.txt`; `installer.yml`'s own
+`publish` job then adds its line and its files to the published release. If a job fails, use
+**Re-run failed jobs**.
 
 Local unsigned build, for testing only (never publish its output): from `companion/`, run
 `npm run build`, then `npx electron-builder --win --dir`, then
