@@ -34,7 +34,7 @@
     "esbuild": "^0.28.2",
     "fengari": "^0.1.5",
     "highlight.js": "^11.13.0",
-    "marked": "^18.0.14",
+    "marked": "^18.4.2",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"

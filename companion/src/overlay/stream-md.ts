@@ -131,11 +131,11 @@ function stepLine(s: ScanState, line: string, lineStart: number, lineEnd: number
   }
 }
 
-/** Normalize an open fenced code block body identically to Marked (`\r\n`/`\r` → `\n`, strip one
- * terminal `\n`). */
+/** Normalize an open fenced code block body identically to Marked: `\r\n`/`\r` → `\n`, and one
+ * terminal `\n` stripped unless it ends a blank line (Marked keeps trailing blank lines since 18.2.1). */
 export function normalizeOpenFenceBody(raw: string): string {
   const norm = raw.replace(/\r\n?/g, "\n");
-  return norm.endsWith("\n") ? norm.slice(0, -1) : norm;
+  return /[^\n]\n$/.test(norm) ? norm.slice(0, -1) : norm;
 }
 
 /** Incremental literal text buffer for an open fenced code block: turns appended raw chunks into
@@ -143,12 +143,14 @@ export function normalizeOpenFenceBody(raw: string): string {
  * touching an HTML sink. */
 export class OpenFenceBuffer {
   private rawEnd = 0;
-  private trailingNl = false;
+  private trailingNl = false; // a line's own `\n`, held back until something follows it
+  private midLine = false; // the text emitted so far ends inside a line
   private pendingCr = false;
 
   reset(bodyStart: number) {
     this.rawEnd = bodyStart;
     this.trailingNl = false;
+    this.midLine = false;
     this.pendingCr = false;
   }
 
@@ -170,12 +172,10 @@ export class OpenFenceBuffer {
     const nextPendingCr = chunk.endsWith("\r");
     const norm = chunk.replace(/\r\n?/g, "\n");
     let emit = (this.trailingNl ? "\n" : "") + norm;
-    if (emit.endsWith("\n")) {
-      this.trailingNl = true;
-      emit = emit.slice(0, -1);
-    } else {
-      this.trailingNl = false;
-    }
+    const endsLine = emit.length > 1 ? emit[emit.length - 2] !== "\n" : this.midLine;
+    this.trailingNl = emit.endsWith("\n") && endsLine;
+    if (this.trailingNl) emit = emit.slice(0, -1);
+    if (emit) this.midLine = !emit.endsWith("\n");
     this.pendingCr = nextPendingCr;
     return emit;
   }

@@ -28,7 +28,7 @@ The SDK's open-source dependencies, such as @anthropic-ai/sdk (MIT), are in the 
 | dompurify | 3.5.2 | MPL-2.0 OR Apache-2.0 | Used under the Apache-2.0 option. |
 | highlight.js | 11.13.0 | BSD-3-Clause | Copyright (c) 2006, Ivan Sagalaev. |
 | koffi | 3.3.2 | MIT | Copyright (C) 2026 Niels Martignène. Win32 FFI (window tracking). |
-| marked | 18.0.14 | MIT | Copyright (c) 2018+, MarkedJS; Copyright (c) 2011-2018, Christopher Jeffrey. |
+| marked | 18.4.2 | MIT | Copyright (c) 2018+, MarkedJS; Copyright (c) 2011-2018, Christopher Jeffrey. |
 
 Transitive runtime dependencies are listed in `companion/package-lock.json`; their licences are
 permissive (MIT, ISC, BSD, Apache-2.0, Unlicense), including @anthropic-ai/sdk 0.131.0 (MIT).
