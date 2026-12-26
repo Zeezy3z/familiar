@@ -165,7 +165,7 @@ game, in a fixed order that never moves between states (`control/control.ts`):
 6. **Familiars:** one row per agent with one status (`familiarStatus`), Use, Sign in, Install…,
    Retry and download progress.
 7. **Projects** (collapsed once a folder is set): folders added by hand or as folders of projects.
-8. **Troubleshooting** (collapsed): Runestrip link (and **Save what Familiar sees**, a 320×32 px
+8. **Troubleshooting** (collapsed): Runestrip link (and **Save strip image**, a 320×32 px
    crop of the strip corner), World of Warcraft, Addon (**Reinstall addon**, **Test overlay**),
    Familiar on this PC (Open config, Reload config, Open log file, Copy diagnostics, Rescan desktop
    quests, build identity), Log.

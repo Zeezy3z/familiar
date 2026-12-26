@@ -254,7 +254,7 @@ await check("a card click with proof approves a request shown whole", async () =
   });
 });
 
-await check("Save what Familiar sees: a PNG of at most 320x32 px with the strip's magenta finder in it", async () => {
+await check("Save strip image: a PNG of at most 320x32 px with the strip's magenta finder in it", async () => {
   const r = await post("/capture-snapshot", "");
   assert(r?.ok && r.file, `not saved: ${JSON.stringify(r)}`);
   const png = readPng(readFileSync(r.file));

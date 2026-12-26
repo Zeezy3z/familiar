@@ -95,7 +95,7 @@ message, so those stay on your PC.
 | "World of Warcraft was not found", or the addon went into `_retail_` | Start WoW: Forever first (Familiar uses the running game's folder), or set `"wowRoot"` and `"wowFlavor": "_forever_"` in `config.json`, then **Troubleshooting → Reload config** and **Reinstall addon**. |
 | Familiar / Familiar Sync missing from the AddOns list | Restart WoW (not `/reload`): it scans for addons only at start. **Reinstall addon** recreates the link `<WoW>\_forever_\Interface\AddOns\Familiar`. |
 | Familiar is "out of date" in the AddOns list | Tick **Load out of date AddOns**; update Familiar when a release supports the new client. |
-| Not linked although WoW is open | The status line says what it sees and what to try. **Troubleshooting → Save what Familiar sees** saves a 320×32 px picture of the game's top-left corner. Check: Familiar is running (tray icon), both addons are enabled, the display mode is windowed, nothing always-on-top covers the strip (`/fam strip tr` moves it), and the game stays on one monitor. |
+| Not linked although WoW is open | The status line says what it sees and what to try. **Troubleshooting → Save strip image** saves a 320×32 px picture of the game's top-left corner. Check: Familiar is running (tray icon), both addons are enabled, the display mode is windowed, nothing always-on-top covers the strip (`/fam strip tr` moves it), and the game stays on one monitor. |
 | "Familiar sees the strip, but its grey steps look the same" | HDR or a colour filter: turn HDR off for that monitor and set WoW's Gamma and Contrast, driver colour settings and tools like ReShade back to default. |
 | The window shows "Saved … - not live" although Familiar is running | Familiar is not reading the game. Most often an overlay sits over the strip, such as **Discord's in-game overlay** (`familiar.log` then says `another window covers the strip`). Turn that overlay off for WoW or move the strip with `/fam strip tr`. |
 | My key or click did not approve | Set the Approve key in the control panel (WoW's binding alone is not enough), wait until the request has settled on the Glass, scroll to its end, and press again. A request marked as too long is approved only in the control panel. |
@@ -318,7 +318,7 @@ submit it there.
 * **What Familiar stores, all on your PC:**
   * `%APPDATA%\Familiar\`: `config.json`, `threads.json` (Familiar's quests), `familiar.log`
     (may contain folder paths; check before sharing), and `strip-<time>.png` only when you click
-    **Save what Familiar sees**.
+    **Save strip image**.
   * `%LOCALAPPDATA%\Familiar\claude\`: the downloaded Claude Code, for the installed app (inside the
     Familiar folder for the ZIP or a clone).
   * `<WoW>\_forever_\Interface\AddOns\FamiliarSync\`: the saved status (above), readable by other

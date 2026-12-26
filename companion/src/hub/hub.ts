@@ -1721,7 +1721,7 @@ export class Hub {
     // The agent's own app has this conversation open and owns writing to it: ask (quit it and
     // Retry, or continue as a copy) instead of silently continuing a copy.
     if (!this.dispatchRefusal(t) && t.nativeId && !t.fork && b?.heldElsewhere?.(t.nativeId)) {
-      if (this.view.held?.threadId === t.id) return this.toast("Choose Retry, Continue as a copy or Cancel first.", "info");
+      if (this.view.held?.threadId === t.id) return this.toast("Choose Retry send, Continue as a copy or Cancel first.", "info");
       this.view.held = { threadId: t.id, text, ...(noCtx ? { noCtx: true } : ctx ? { ctx } : {}) };
       this.changed("held");
       return;
@@ -2115,7 +2115,7 @@ export function agentName(a: AgentKind) {
 }
 
 function stillHeld(a: AgentKind) {
-  return `Still open in the ${agentName(a)} app or a terminal. Quit it there, then press Retry.`;
+  return `Still open in the ${agentName(a)} app or a terminal. Quit it there, then press Retry send.`;
 }
 
 function realPath(p: string): string {

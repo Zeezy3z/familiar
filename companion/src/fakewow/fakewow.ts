@@ -214,7 +214,9 @@ function draw(now: number) {
     ctx.fillStyle = "#ddd";
     ctx.fillText(`> ${typed}▍`, r.composer.x + 8, r.composer.y + 24);
     ctx.fillStyle = "#888";
-    ctx.fillText("F1 +Claude · F2 +Codex · F3 approve · F4 deny · F5 back · F6 toggle panel · type + Enter", r.composer.x + 8, r.composer.y + 52);
+    const hints = ["F1 +Claude", "F2 +Codex", "F3 Approve", "F4 Deny", "F5 Back", "F6 Toggle panel", "Enter Send"];
+    const slot = (r.composer.w - 16) / hints.length;
+    hints.forEach((hint, i) => ctx.fillText(hint, r.composer.x + 8 + i * slot, r.composer.y + 52, slot - 4));
   }
   const t = regions().tracker;
   ctx.strokeStyle = "rgba(184,150,58,0.5)";

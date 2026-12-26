@@ -111,7 +111,9 @@
   .req-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: calc(var(--u)*.8) calc(var(--u)*1.6); }
   .req h3 { margin: 0; font-size: var(--fs-md); color: var(--text); overflow-wrap: anywhere; }
   .badge { border: 1px solid var(--warn); border-radius: var(--r-btn); padding: 0 6px; font-size: var(--fs-sm); color: var(--warn); white-space: nowrap; }
-  .req-meta { margin: 2px 0 calc(var(--u)*1.2); }
+  .req-meta { display: flex; flex-wrap: wrap; gap: 2px 1em; margin: 2px 0 calc(var(--u)*1.2); overflow-wrap: anywhere; }
+  .req-meta span:empty { display: none; }
+  .req-effect { margin: calc(var(--u)*1.2) 0; overflow-wrap: anywhere; }
   .req-full { margin: 0; padding: calc(var(--u)*1.6); max-height: 160px; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: var(--r); font: var(--fs-sm) var(--mono); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
   .req-full:empty::before { content: "No more detail came with this request."; color: var(--muted); }
   .req-msg { margin: calc(var(--u)*1.2) 0 0; }
@@ -214,7 +216,7 @@
     <div class="set" id="approve-key-row"><span class="sl" id="approve-key-l">Approve key</span>
       <div class="sc"><kbd id="approve-key-val"></kbd>
         <button type="button" id="b-key-set" aria-pressed="false" aria-describedby="approve-key-l approve-key-line">Set key…</button>
-        <button type="button" class="small" id="b-key-clear" hidden>Clear</button></div>
+        <button type="button" class="small" id="b-key-clear" hidden>Clear key</button></div>
       <div class="sh" id="approve-key-status" role="status"><span id="approve-key-line"></span> <span id="approve-key-warn" class="warn"></span></div>
       <div class="sh" id="approve-key-how" hidden>Bind “Approve the pending request” in WoW (Esc → Options → Keybindings → AddOns → Familiar), then choose Set key and press the same key here.</div></div>
     <div class="set"><label class="sl" for="ui-click">Approve by mouse click</label>
@@ -239,7 +241,7 @@
   <details class="card" id="troubleshooting"><summary>Troubleshooting</summary>
     <div class="diagnostic-grid">
       <section aria-labelledby="link-title"><h3 id="link-title">Runestrip link</h3><div class="kv" id="link"></div>
-        <div class="btns"><button type="button" id="b-snapshot" title="Saves a picture of the top-left 320×32 pixels of the game window, where the strip is drawn. It stays on your PC.">Save what Familiar sees</button></div>
+        <div class="btns"><button type="button" id="b-snapshot" title="Saves a picture of the top-left 320×32 pixels of the game window, where the strip is drawn. It stays on your PC.">Save strip image</button></div>
         <p class="hint" id="snapshot-result" role="status"></p></section>
       <section aria-labelledby="game-title"><h3 id="game-title">World of Warcraft</h3><div class="kv" id="game"></div></section>
       <section class="wide" aria-labelledby="addon-title"><h3 id="addon-title">Addon</h3><div class="kv" id="addon"></div><ul id="notes" class="hint"></ul>

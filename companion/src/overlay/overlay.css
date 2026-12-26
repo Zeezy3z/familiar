@@ -69,8 +69,8 @@ body.hidden { opacity: 0; }
 .catch-copy { flex: 1; min-width: 0; }
 .catch-title { display: flex; gap: calc(var(--u-fixed) * 2); }
 .catch-title b { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #ead8a4; }
-.catch-meta, .catch-excerpt { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.catch-meta { color: var(--text-dim); font-size: var(--fs-sm); }
+.catch-meta span, .catch-excerpt { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.catch-meta { display: flex; column-gap: 1em; color: var(--text-dim); font-size: var(--fs-sm); }
 .catch-excerpt { color: var(--text); }
 .catch-title .warn { color: var(--warn); font-weight: 700; }
 .catch-actions { display: flex; flex-direction: row; align-items: center; justify-content: center; gap: calc(var(--u-fixed) * 1.25); }
@@ -159,7 +159,7 @@ body.hidden { opacity: 0; }
 .qstate.ok b::before { content: "✓ "; } .qstate.warn b::before { content: "! "; } .qstate.error b::before { content: "✗ "; } .qstate.working b::before { content: "◌ "; }
 .qapp { margin: var(--u-fixed) 0 calc(var(--u-fixed) * 0.5); }
 .qstate.ok { color: var(--ok); } .qstate.warn { color: var(--warn); } .qstate.error { color: var(--err); } .qstate.working { color: var(--info); }
-.objectives { margin-top: calc(var(--u-fixed) * 1.5); padding: calc(var(--u-fixed) * 1.25) calc(var(--u-fixed) * 2); background: rgba(255, 209, 0, 0.05); border-left: 2px solid var(--gold-dim); }
+.objectives { margin-top: calc(var(--u-fixed) * 1.5); padding: calc(var(--u-fixed) * 1.25) calc(var(--u-fixed) * 2); background: rgba(255, 209, 0, 0.05); }
 .obj-h { font-family: var(--display); color: var(--gold); font-size: var(--fs-sm); }
 .obj { font-size: var(--fs-sm); color: var(--text); }
 .obj.completed { color: var(--muted); text-decoration: line-through; }
@@ -167,7 +167,7 @@ body.hidden { opacity: 0; }
 
 .entry { margin: calc(var(--u) * 1.5) 0; }
 .entry.user .who { font-family: var(--display); color: #b9a3ff; font-size: var(--fs-sm); }
-.entry.user .body { color: #dcd2ff; border-left: 2px solid #7b61ff; padding-left: calc(var(--u) * 2); }
+.entry.user .body { color: #dcd2ff; }
 .entry.reasoning { color: var(--muted); font-style: italic; font-size: var(--fs-sm); }
 .md p { margin: 0.35em 0; }
 .md h1, .md h2, .md h3, .md h4 { font-family: var(--display); color: var(--gold); margin: 0.6em 0 0.2em; font-weight: normal; }
@@ -189,13 +189,13 @@ body.hidden { opacity: 0; }
 .tout { font-family: var(--mono); font-size: var(--fs-sm); background: #0b0b0d; border: 1px solid var(--line-soft); padding: var(--u) calc(var(--u) * 1.5); white-space: pre-wrap; word-break: break-word; max-height: 18em; overflow: hidden; color: var(--text-dim); }
 
 .card { border: 1px solid var(--line); background: linear-gradient(180deg, rgba(60, 46, 12, 0.55), rgba(20, 16, 6, 0.55)); padding: calc(var(--u) * 1.5) calc(var(--u) * 2); border-radius: var(--r-btn); }
-/* No outer glow: the pane clips it. A left bar marks a pending card instead. */
-.card.pending { border-color: var(--warn); border-left: 3px solid var(--warn); box-shadow: none; }
+.card.pending { border-color: var(--warn); }
 .card.expired { opacity: 0.75; }
 .card-h { font-family: var(--display); color: var(--gold); }
 .card-where { font-size: var(--fs-sm); color: var(--text-dim); margin: 0 0 calc(var(--u) * 0.5); overflow-wrap: anywhere; }
 .bang { color: var(--gold); font-weight: 700; }
-.card-b { font-family: var(--mono); font-size: var(--fs-sm); white-space: pre-wrap; word-break: break-word; margin: var(--u) 0; color: var(--text); max-height: 14em; overflow: hidden; }
+pre.card-b { font-family: var(--mono); }
+.card-b { font-size: var(--fs-sm); white-space: pre-wrap; word-break: break-word; margin: var(--u) 0; color: var(--text); max-height: 14em; overflow: hidden; }
 .card-b.approval-preview { max-height: none; overflow: visible; }
 .preview-note { color: var(--text-dim); }
 .preview-cut { color: var(--err); font-weight: 700; font-size: var(--fs-sm); margin: calc(var(--u) * 0.5) 0 var(--u); }
@@ -327,8 +327,7 @@ body.short-detail .welcome .portrait, .welcome.faceless .portrait, .welcome.tigh
 .tl.st-running .tl-a::before { content: "◌ "; color: var(--info); }
 
 /* ---- the Stop glow (painted over the native button's rect) ---- */
-.glow { position: absolute; border-radius: 4px; box-shadow: 0 0 8px 2px rgba(255, 190, 40, 0.9), inset 0 0 6px rgba(255, 190, 40, 0.6); pointer-events: none; }
-.glow.red { box-shadow: 0 0 6px 1px rgba(255, 80, 60, 0.7); animation: none; }
+#glow-stop { position: absolute; border-radius: 4px; box-shadow: 0 0 6px 1px rgba(255, 80, 60, 0.7); pointer-events: none; }
 
 /* ---- the familiar calls from the minimap (round 6 §2.2) ---- */
 /* The element is the addon's minimap button rect (overlay.ts places it; no rect, no badge) and paints nothing
@@ -363,15 +362,12 @@ body.short-detail .welcome .portrait, .welcome.faceless .portrait, .welcome.tigh
 .toast.done::after, .toast.error::after { content: ""; display: block; height: 1px; margin-top: var(--u); background: linear-gradient(90deg, transparent, var(--gold-dim) 22%, var(--gold-dim) 78%, transparent); }
 .toast.error::after { background: linear-gradient(90deg, transparent, var(--err) 22%, var(--err) 78%, transparent); }
 
-@keyframes pulse { 50% { opacity: 0.45; } }
 @keyframes blink { 50% { opacity: 0; } }
 /* Raid warnings off (round 7 §2.3): #toasts is #detail's first child (overlay.ts), so a notice takes a row
    above the quest header and the transcript moves down; nothing is painted over the header. */
 #toasts.inwin { position: static; flex: none; align-items: stretch; gap: 1px; }
-#toasts.inwin .toast { font-family: inherit; font-size: var(--fs-sm); letter-spacing: normal; min-width: 0; max-width: none; background: rgba(24, 19, 8, 0.96); border: 0; border-left: 3px solid var(--gold);
+#toasts.inwin .toast { font-family: inherit; font-size: var(--fs-sm); letter-spacing: normal; min-width: 0; max-width: none; background: rgba(24, 19, 8, 0.96); border: 0;
   border-radius: 0; padding: calc(var(--u-fixed) * 0.75) calc(var(--u-fixed) * 2.5); text-shadow: var(--shadow); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: toastIn var(--m-arrive) ease-out; }
-#toasts.inwin .toast.approval { border-left-color: var(--warn); }
-#toasts.inwin .toast.error { border-left-color: var(--err); }
 /* Inside the window the moment stays one line: a small seal leads the title, the rewards follow after " · ", no rules. */
 #toasts.inwin .toast.done::after, #toasts.inwin .toast.error::after { display: none; }
 #toasts.inwin .toast .seal { display: inline-block; width: 1em; height: 1em; margin: 0 0.4em 0 0; vertical-align: -0.15em; animation: none; }

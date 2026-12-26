@@ -108,14 +108,34 @@ export function journey(s: JourneyStatus) {
   return guide("All set — type /fam in WoW", startHint, "ok");
 }
 
+/** Shared decision copy for the full request and the in-game card. */
+export function requestAgent(id: string, label: string): string {
+  return id === "claude" ? "Claude Code" : label;
+}
+
+export function requestEffect(agentId: string, incomplete?: boolean, question?: boolean): string {
+  if (agentId === "familiar") return "Practice only. Neither choice runs anything.";
+  if (incomplete) return "Deny blocks this request.";
+  if (question) return "Choose an answer to send it to the agent. Deny sends no answer.";
+  return "Approve lets the agent do what this request describes, with your access on this PC. Deny blocks it.";
+}
+
 /** The words for "Always" on a request, here and on the Glass: Claude and Codex keep the grant for the rest of
  * this quest; other agents decide its scope themselves. `done` is what the panel says after the click. `agent` is
  * an id ("claude") or, from status.requests[], the label the hub names it by ("Claude"). */
-export function alwaysLabel(agent: unknown): { label: string; done: string } {
+export function alwaysLabel(agent: unknown): { label: string; done: string; effect: string } {
   const id = typeof agent === "string" ? agent.toLowerCase() : "";
   return id === "claude" || id === "codex"
-    ? { label: "Always (this quest)", done: "Approved for the rest of this quest" }
-    : { label: "Always (agent decides how long)", done: "Approved; the agent decides how long it lasts" };
+    ? {
+        label: "Always (this quest)", done: "Approved for the rest of this quest",
+        effect: id === "claude"
+          ? "Always also applies the rules shown above for the rest of this quest."
+          : "Always also approves similar requests for the rest of this quest.",
+      }
+    : {
+        label: "Always (agent decides how long)", done: "Approved; the agent decides how long it lasts",
+        effect: "Always lets the agent decide what else is approved and for how long.",
+      };
 }
 
 /** One status per Familiars row. `ready` only says the program started and answered (an ACP agent such as Grok
