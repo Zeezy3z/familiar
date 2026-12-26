@@ -76,7 +76,7 @@ export async function controlRound4Journey(page, origin, width, snapshot = async
   await page.waitForFunction(() => document.getElementById('portrait').getAttribute('src') === 'assets/working-192.png');
   check('portrait: answered, it goes back to work', await face() === 'working-192.png');
 
-  // ---- Link Doctor and "Save what Familiar sees" ----
+  // ---- Link Doctor and "Save strip image" ----
   await open();
   const doctor = 'Familiar sees the game but no coloured strip in its top-left corner. In game: is Familiar ticked in AddOns? Type /fam strip — it should say TOPLEFT.';
   await status({ linked: false, layout: null, doctor: { step: 'strip', level: 'warn', text: doctor } });
@@ -88,7 +88,7 @@ export async function controlRound4Journey(page, origin, width, snapshot = async
     && JSON.stringify(await body()) === JSON.stringify({ text: doctor, warn: true }));
   await openTroubleshooting();
   check('doctor: Troubleshooting repeats the sentence under Runestrip link', (await page.locator('#link').textContent()).includes('Link doctor') && (await page.locator('#link').textContent()).includes('no coloured strip'));
-  check('doctor: Save what Familiar sees sits under the link details and nothing is saved by itself', await page.locator('#b-snapshot').isVisible() && await sent() === '[]');
+  check('doctor: Save strip image sits under the link details and nothing is saved by itself', await page.locator('#b-snapshot').isVisible() && await sent() === '[]');
   await snapshot(`control-${width}-doctor-strip`);
   await page.evaluate(() => { window.preview.answer.captureSnapshot = { ok: true, file: 'C:\\Users\\player\\AppData\\Roaming\\Familiar\\strip-20261103-153012.png' }; });
   await page.locator('#b-snapshot').click();

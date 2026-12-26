@@ -12,7 +12,7 @@ import { OpenFenceBuffer, StreamingMarkdownSplitter, type StreamingSplit } from 
 import type { GlassBridge } from "../main/preload-overlay";
 import { CUES, type Cue, DEFAULT_CUE_VOLUME, playCue } from "../shared/cues";
 import { INCOMPLETE_REQUEST, REPLY_READY, needYou, repliesReady } from "../shared/words";
-import { alwaysLabel } from "../control/journey"; // one "Always" wording, the control panel's
+import { alwaysLabel, requestAgent, requestEffect } from "../control/journey"; // one "Always" wording, the control panel's
 const bridge = window.familiar as GlassBridge;
 
 type Rect = [number, number, number, number];
@@ -740,6 +740,7 @@ function renderDetail(d: DetailModel) {
   // A message card's grant names this conversation and the hash of the text it shows: a proof for it
   // covers exactly that text (hub textCardAct).
   const about = (type: string, hash: string) => ({ type, thread: d.id, hash });
+  const retryHelp = (app: string) => `This conversation is open in the ${esc(app)} app or a terminal. Close the conversation in the terminal or quit ${esc(app)} from the tray. Choose Retry send to use the original conversation. The desktop app won’t show replies to a copy.`;
   // Confirmation before continuing a desktop-app conversation (always last).
   let conf = els.content.querySelector<HTMLElement>(".confirm");
   if (d.confirm) {
@@ -749,14 +750,14 @@ function renderDetail(d: DetailModel) {
     }
     const app = agentLabel(d.agent);
     const why = d.confirm.retry
-      ? `It's open in the ${esc(app)} app or a terminal right now, which owns writing to it. Quit it there (${esc(app)} app: tray → Quit) and press Retry to continue this same conversation, or continue as a copy (fork), which that app won't show.`
+      ? retryHelp(app)
       : d.confirm.fork
-        ? "It's open in another app right now, so Familiar continues a copy (fork); that app won't show the replies. Close it there first to keep one conversation."
-        : "Familiar continues this same conversation; you'll see these turns there the next time you open it.";
+        ? "This conversation is open in another app. Close it there to keep one conversation. The other app won’t show replies to a copy."
+        : "Your message and the replies will appear in the original conversation when you reopen it.";
     const confHtml = `<div class="card-h">Continue this desktop conversation?</div>
-      <div class="card-b">${esc(d.project)} - ${esc(d.title)}<br><i>${why} You're only asked once per conversation.</i></div>
+      <div class="card-b">${esc(app)} in ${esc(d.project)}<br>${esc(d.title)}<br>${why} Familiar asks once per conversation.</div>
       <pre class="card-b">${esc(d.confirm.text)}</pre>
-      <div class="btns">${d.confirm.retry ? `<span class="btn ok" data-act="${attr(about("adoptRetry", d.confirm.hash))}">Retry</span>` : ""}<span class="btn${d.confirm.retry ? "" : " ok"}" data-act="${attr(about("adoptConfirm", d.confirm.hash))}">${d.confirm.fork ? "Continue as a copy" : "Continue here"}</span><span class="btn" data-act="${attr(about("adoptNew", d.confirm.hash))}">New quest in ${esc(d.project)}</span><span class="btn no" data-act="${attr({ type: "adoptCancel" })}">Cancel</span></div>`;
+      <div class="btns">${d.confirm.retry ? `<span class="btn ok" data-act="${attr(about("adoptRetry", d.confirm.hash))}">Retry send</span>` : ""}<span class="btn${d.confirm.retry ? "" : " ok"}" data-act="${attr(about("adoptConfirm", d.confirm.hash))}">${d.confirm.fork ? "Continue as a copy" : "Send to original"}</span><span class="btn" data-act="${attr(about("adoptNew", d.confirm.hash))}">New quest in ${esc(d.project)}</span><span class="btn no" data-act="${attr({ type: "adoptCancel" })}">Cancel</span></div>`;
     if (setHtml(conf, confHtml)) cardHashCache.delete(conf);
     if (prev.nextSibling !== conf) prev.after(conf);
     prev = conf;
@@ -774,10 +775,10 @@ function renderDetail(d: DetailModel) {
       held.className = "card pending held";
     }
     const app = agentLabel(d.agent);
-    const heldHtml = `<div class="card-h">Open in the ${esc(app)} app</div>
-      <div class="card-b"><i>This conversation is open in the ${esc(app)} app or a terminal, which owns writing to it. Quit it there (${esc(app)} app: tray → Quit) and press Retry to send this to the same conversation, or continue as a copy (fork), which that app won't show.</i></div>
+    const heldHtml = `<div class="card-h">Message waiting for ${esc(app)} in ${esc(d.project)}</div>
+      <div class="card-b">${retryHelp(app)}</div>
       <pre class="card-b">${esc(d.held.text)}</pre>
-      <div class="btns"><span class="btn ok" data-act="${attr(about("heldRetry", d.held.hash))}">Retry</span><span class="btn" data-act="${attr(about("heldCopy", d.held.hash))}">Continue as a copy</span><span class="btn no" data-act="${attr({ type: "heldCancel" })}">Cancel</span></div>`;
+      <div class="btns"><span class="btn ok" data-act="${attr(about("heldRetry", d.held.hash))}">Retry send</span><span class="btn" data-act="${attr(about("heldCopy", d.held.hash))}">Continue as a copy</span><span class="btn no" data-act="${attr({ type: "heldCancel" })}">Cancel</span></div>`;
     if (setHtml(held, heldHtml)) cardHashCache.delete(held);
     if (prev.nextSibling !== held) prev.after(held);
     prev = held;
@@ -851,9 +852,9 @@ function approvalCard(e: EntryView, d: ThreadDetail, pinned: boolean): string {
     const tail = pinned && !e.cut ? `<span class="approve-pc tail-hint">▼ Read to the end to approve</span>` : "";
     ask = `<div class="btns">${grant}${tail}${deny}</div>`;
   }
-  const where = [d.project, d.cwd && pathTail(d.cwd)].filter(Boolean).join(" · ");
-  const effect = e.options?.length ? `Your answer goes to ${esc(agent)}.`
-    : `Approving lets ${esc(agent)} do this${d.project ? ` in ${esc(d.project)}` : ""}, with your access on this PC.`;
+  const where = [d.project, d.cwd !== d.project && d.cwd].filter(Boolean).join(" · ");
+  const effect = requestEffect(d.agent, e.incomplete, !!e.options?.length)
+    + (d.agent === "familiar" ? "" : " Unsure? Deny. Nothing has happened yet.");
   const unseen = pinned && !e.cut && !tailSeen.has(`${d.id}:${e.requestId}`);
   return `<div class="card ${pending ? "pending" : e.approval}${unseen ? " tail-unseen" : ""}" data-request="${esc(`${d.id}:${e.requestId}`)}">
     ${pinned ? '<div class="card-read">' : ""}
@@ -862,7 +863,7 @@ function approvalCard(e: EntryView, d: ThreadDetail, pinned: boolean): string {
     ${pending && e.cut ? `<div class="preview-cut" role="alert">! ${e.incomplete ? INCOMPLETE_REQUEST : "Part of this request is not shown here. To approve it, read it in full in Familiar's control panel on your PC — or Deny."}</div>` : ""}
     ${preview.shortened ? `<span class="btn preview-toggle" aria-expanded="${!!e.expanded}" data-act="${attr({ type: "approvalPreview", thread: d.id, id: e.id })}"><span aria-hidden="${!!e.expanded}">Show more of preview</span><span aria-hidden="${!e.expanded}">Collapse preview</span></span>` : ""}
     <pre class="card-b approval-preview">${diffHtml(preview.text)}${preview.shortened && !e.expanded ? "\n… [More preview text hidden]" : ""}</pre>
-    ${pending ? `<div class="card-what">${effect} <span class="preview-note">The agent wrote this itself. Unsure? Deny: nothing has happened yet.</span></div>` : `<div class="card-s">${approvalText(e.approval, d.agent)}</div>`}
+    ${pending ? `<div class="card-what">${d.agent === "familiar" ? "" : `<span class="preview-note">Request written by ${esc(requestAgent(d.agent, agent))}.</span> `}${esc(effect)}</div>` : `<div class="card-s">${approvalText(e.approval, d.agent)}</div>`}
     ${pinned ? "</div>" : ""}${ask}
     ${pending && e.refused ? `<div class="card-refused" role="alert">✗ ${esc(e.refused)}</div>` : ""}
   </div>`;
@@ -1066,11 +1067,11 @@ function render() {
 // Long folders keep only their last two parts; a blank folder (Hide names) is left out.
 const pathTail = (p: string) => { const s = p.split(/[\\/]/).filter(Boolean); return s.length > 2 ? "…\\" + s.slice(-2).join("\\") : p; };
 
-// What is waiting elsewhere: one line ("1 needs you · 2 replies ready"), the open quest left out (its
+// What is waiting elsewhere: one line ("1 needs you, 2 replies ready"), the open quest left out (its
 // own card or reply is in front of you). The notes open on demand.
 function waitingLine(items: { label: string }[]) {
   const replies = items.filter((i) => i.label === REPLY_READY).length;
-  return [items.length - replies && needYou(items.length - replies), replies && repliesReady(replies)].filter(Boolean).join(" · ");
+  return [items.length - replies && needYou(items.length - replies), replies && repliesReady(replies)].filter(Boolean).join(", ");
 }
 function renderAttention() {
   if (!model) return;
@@ -1083,7 +1084,7 @@ function renderAttention() {
   const pageSize = Math.max(1, Math.min(4, Math.floor((paneHeight * 0.65 - 60) / Math.max(45, smallFont * 4.6))));
   notesPage = Math.min(notesPage, Math.max(0, Math.ceil(items.length / pageSize) - 1));
   const control = (label: string, action: unknown) => `<span class="btn" data-act="${attr(action)}">${label}</span>`;
-  const note = (item: (typeof items)[number]) => `<div class="catch-note"><div class="catch-copy"><div class="catch-title"><b>${esc(item.title)}</b><span class="${item.label === REPLY_READY ? "" : "warn"}">${esc(item.label)}</span></div><div class="catch-meta">${esc(agentLabel(item.agent))} · ${esc(item.project)} · ${esc(item.mode)}${item.cwd ? ` · ${esc(pathTail(item.cwd))}` : ""}</div><div class="catch-excerpt">${esc(item.excerpt)}</div></div><div class="catch-actions">${control("Open quest", { type: "local", what: "openUpdate", thread: item.thread, entry: item.entry })}${item.pending ? "" : control("Caught up", { type: "caughtUp", thread: item.thread, entry: item.entry, revision: item.revision })}</div></div>`;
+  const note = (item: (typeof items)[number]) => `<div class="catch-note"><div class="catch-copy"><div class="catch-title"><b>${esc(item.title)}</b><span class="${item.label === REPLY_READY ? "" : "warn"}">${esc(item.label)}</span></div><div class="catch-meta">${[agentLabel(item.agent), item.project, item.mode, item.cwd && pathTail(item.cwd)].map(value => value ? `<span>${esc(value)}</span>` : "").join(" ")}</div><div class="catch-excerpt">${esc(item.excerpt)}</div></div><div class="catch-actions">${control("Open quest", { type: "local", what: "openUpdate", thread: item.thread, entry: item.entry })}${item.pending ? "" : control("Caught up", { type: "caughtUp", thread: item.thread, entry: item.entry, revision: item.revision })}</div></div>`;
   const pages = items.length > pageSize ? `<div class="catch-pages">${notesPage ? control("Previous", { type: "local", what: "notesPage", page: notesPage - 1 }) : ""}<span>${notesPage * pageSize + 1}–${Math.min(items.length, notesPage * pageSize + pageSize)} of ${items.length}</span>${(notesPage + 1) * pageSize < items.length ? control("Next", { type: "local", what: "notesPage", page: notesPage + 1 }) : ""}</div>` : "";
   const urgent = items.some((i) => i.label !== REPLY_READY);
   setHtml(els.attention, `<div class="catch-head">${control(`<b class="${urgent ? "warn" : ""}">${notesOpen ? "▾" : "▸"} ${waitingLine(items)}</b>`, { type: "local", what: "notes" })}</div>` +
@@ -1098,7 +1099,7 @@ function renderFocusReview() {
   if (!layout?.focus || !others.length) { els.focusReview.style.display = "none"; return; }
   els.focusReview.style.display = "";
   const urgent = others.some(item => item.label !== REPLY_READY);
-  const label = `Other quests: ${waitingLine(others)}${focusReviewOpen ? " · Hide" : ""}`;
+  const label = `Other quests: ${waitingLine(others)}${focusReviewOpen ? " (hide)" : ""}`;
   const html = `<span class="btn focus-review-toggle ${urgent ? "warn" : ""}" aria-expanded="${focusReviewOpen}" data-act="${attr({ type: "local", what: "focusReview" })}">${label}</span>` +
     (focusReviewOpen ? `<div class="focus-review-copy">Use Full view below.</div>` : "");
   setHtml(els.focusReview, html);

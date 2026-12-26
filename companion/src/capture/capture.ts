@@ -67,7 +67,7 @@ const reasm = new Reassembler((_id, payload) => {
 });
 
 bridge.on("stop", () => stop());
-// "Save what Familiar sees": main asks for a small crop of the next frame (see takeSnapshot).
+// "Save strip image": main asks for a small crop of the next frame (see takeSnapshot).
 let snapshotWanted: { id: number; width: number; height: number } | null = null;
 bridge.on("snapshot", (r: { id: number; width: number; height: number }) => {
   if (!stream) return bridge.send("snapshot", { id: r.id, error: "Familiar isn't reading the WoW window right now" });

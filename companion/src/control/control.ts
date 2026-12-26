@@ -1,7 +1,7 @@
 // Desktop control panel, in a fixed order that never moves between states: header · Requests waiting (when any) ·
 // one status line · Play · Safety · Familiars · Projects · Troubleshooting (collapsed) · footer. Text that came from
 // an agent, the game or the network is only ever set with textContent (or esc() inside a template), never as markup.
-import { PRIVACY, alwaysLabel, approveKeyStatus, familiarStatus, journey, keyToBinding, portraitFor, privacyLevel, waitingOnlyHere, type PrivacyLevel } from "./journey";
+import { PRIVACY, alwaysLabel, requestAgent, requestEffect, approveKeyStatus, familiarStatus, journey, keyToBinding, portraitFor, privacyLevel, waitingOnlyHere, type PrivacyLevel } from "./journey";
 import { buildPresentation, restartGuidance, updateLine, versionLabel, versionMismatch } from "./build";
 import type { ControlBridge } from "../shared/bridge";
 import { CUES, cueLabel, playCue } from "../shared/cues";
@@ -187,7 +187,7 @@ function buildRequest(r: PanelRequest): HTMLElement {
   const btns = make("div", "btns");
   const decisions: [string, string, string][] = [["allow", "Approve", "ok"], ["deny", "Deny", "primary"], ["allowAlways", alwaysLabel(r.agentId ?? r.agent).label, "always"]];
   for (const [decision, label, cls] of decisions) {
-    const b = make("button", cls, { type: "button", "data-decide": decision, "aria-describedby": `${id}-title` }) as HTMLButtonElement;
+    const b = make("button", cls, { type: "button", "data-decide": decision, "aria-describedby": `${id}-title ${id}-meta ${id}-effect` }) as HTMLButtonElement;
     b.textContent = label;
     b.disabled = true;
     btns.append(b);
@@ -195,10 +195,12 @@ function buildRequest(r: PanelRequest): HTMLElement {
   setTimeout(() => { if (!row.dataset.sent) btns.querySelectorAll("button").forEach((b) => (b.disabled = false)); }, SETTLE_MS);
   const head = make("div", "req-head");
   const badge = make("span", "badge", { hidden: "" });
-  badge.textContent = "Too long for the in-game card";
+  const meta = make("p", "hint req-meta", { id: `${id}-meta` });
+  meta.append(make("span", "req-agent"), make("span", "req-project"), make("span", "req-quest"), make("span", "req-time"));
   head.append(make("h3", "req-title", { id: `${id}-title` }), badge);
   // The whole text comes first; the buttons follow it; the answer lands under them.
-  row.append(head, make("p", "hint req-meta"), make("pre", "req-full", { id: `${id}-full`, tabindex: "0", "aria-label": "The full request" }), btns, make("p", "req-msg", { role: "status" }));
+  row.append(head, meta, make("pre", "req-full", { id: `${id}-full`, tabindex: "0", "aria-label": "Request details" }),
+    make("p", "req-effect", { id: `${id}-effect` }), btns, make("p", "req-msg", { role: "status" }));
   return row;
 }
 
@@ -213,10 +215,16 @@ function renderRequests(list: unknown) {
     seen.add(key);
     let row = requestRows.get(key);
     if (!row) { row = buildRequest(r); requestRows.set(key, row); host.append(row); } // newcomers join at the end: nothing above moves
-    const since = Number.isFinite(r.at) ? ` · waiting since ${new Date(r.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
+    const since = Number.isFinite(r.at) ? `Waiting since ${new Date(r.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
     const set = (sel: string, value: string) => { const el = row!.querySelector(sel)!; if (el.textContent !== value) el.textContent = value; };
     set(".req-title", r.title || "Request");
-    set(".req-meta", [providerLabels[r.agent] ?? r.agent, r.project, r.questTitle].filter(Boolean).join(" · ") + since);
+    const agent = r.agentId ?? r.agent;
+    set(".req-project", r.project ? `Zone: ${r.project}` : "");
+    set(".req-quest", r.questTitle ? `Quest: ${r.questTitle}` : "");
+    set(".req-time", since);
+    set(".req-agent", requestAgent(agent, providerLabels[agent] ?? r.agent));
+    set(".req-effect", requestEffect(agent, r.incomplete)
+      + (r.canAlways && !r.incomplete ? " " + alwaysLabel(agent).effect : ""));
     set(".req-full", requestText(r)!); // left alone while unchanged, so a reader's scroll position stays put
     row.querySelector<HTMLElement>(".badge")!.hidden = r.cut !== true;
     set(".badge", r.incomplete ? INCOMPLETE_REQUEST : "Too long for the in-game card");
@@ -298,10 +306,14 @@ function renderTroubleshootingLink(s: any) {
   setInner("link", kv([
     ["Status", s.linked ? "Linked" : s.game ? "Searching for the game link…" : "Waiting for WoW", s.linked ? "ok" : "warn"],
     ...(typeof s.doctor?.text === "string" && s.doctor.text ? [["Link doctor", s.doctor.text, s.doctor.level === "ok" ? "ok" : s.doctor.level === "warn" ? "warn" : "muted"] as [string, unknown, string]] : []),
-    ["Capture", c.fps ? `${c.fps} fps · ${c.frameW}×${c.frameH}` : "—"],
-    ["Frames", `${c.decoded ?? 0} decoded · ${c.crc ?? 0} crc · ${c.missed ?? 0} missed`],
-    ["Messages", `${c.msgs ?? 0} received${s.lastMsgAgo != null ? ` · last ${Math.round(s.lastMsgAgo / 1000)}s ago` : ""}`],
-    ["Lock", c.lock ? `${c.lock.x.toFixed(1)}, ${c.lock.y.toFixed(1)} · ${c.lock.pitch.toFixed(2)}px cells` : "—"],
+    ["Capture", c.fps == null ? "—" : `${c.fps} fps`],
+    ["Frame size", c.frameW != null && c.frameH != null ? `${c.frameW}×${c.frameH}` : "—"],
+    ["Decoded frames", c.decoded ?? "—"],
+    ["CRC errors", c.crc ?? "—"],
+    ["Missed frames", c.missed ?? "—"],
+    ["Messages received", c.msgs ?? "—"],
+    ["Last message", s.lastMsgAgo == null ? "—" : `${Math.round(s.lastMsgAgo / 1000)}s ago`],
+    ["Lock", c.lock ? `${c.lock.x.toFixed(1)}, ${c.lock.y.toFixed(1)} (${c.lock.pitch.toFixed(2)}px cells)` : "—"],
     ["Overlay", paused ? "paused" : s.overlay?.shown ? "showing" : "hidden"],
     ["Quests", String(s.threads ?? 0)],
     ...(c.error ? [["Error", c.error, "err"] as [string, unknown, string]] : []),
@@ -378,7 +390,7 @@ btn("b-reload", "Config reloaded", async () => { await bridge.invoke("reloadConf
 btn("b-logs", "Log file opened", () => openFile("openLogs"));
 btn("b-diag", "Diagnostics copied to the clipboard (redacted). Review before posting.", () => bridge.invoke("diagnostics"));
 btn("b-refresh", "Desktop quests rescanned", async () => { await bridge.invoke("refresh"); await refreshStatus(); });
-// Save what Familiar sees: a small crop of the strip corner, written by the companion; named here, never shown.
+// Save strip image: a small crop of the strip corner, written by the companion; named here, never shown.
 btn("b-snapshot", () => "", async () => { // the line under the button is the answer
   $("snapshot-result").replaceChildren();
   const r = await bridge.invoke("captureSnapshot");
@@ -576,7 +588,7 @@ function renderProjects(value: unknown) {
   if (!projectsShown) { projectsShown = true; ($("projects") as HTMLDetailsElement).open = none; }
   text("project-lead", none ? "Give me a folder and I'll have somewhere to go. " : "");
   text("project-history", p.history > 0 ? ` Found from your agents so far: ${p.history}.` : "");
-  const row = (label: string, path: string) => `<div class="prov"><span class="g" aria-hidden="true">▪</span><span class="n">${label}</span><span class="d">${esc(path)}</span><span class="a"><button class="small" type="button" data-remove="${esc(path)}" aria-label="Remove ${esc(path)}">✕</button></span></div>`;
+  const row = (label: string, path: string) => `<div class="prov"><span class="g" aria-hidden="true">▪</span><span class="n">${label}</span><span class="d">${esc(path)}</span><span class="a"><button class="small" type="button" data-remove="${esc(path)}" aria-label="Remove ${esc(path)}">Remove</button></span></div>`;
   setHtml($("project-rows"), [...p.explicit.map((x) => row("Project", x)), ...p.roots.map((x) => row("Projects in", x))].join(""), ["remove"]);
 }
 // Replace a list's markup only when it changed, and give keyboard focus back to the same control afterwards:

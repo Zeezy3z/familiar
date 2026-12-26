@@ -1223,7 +1223,7 @@ function doctorNow() {
     startedAt: searchSince, now, refusedExe: lastCover && now - lastCover.at < 5000 ? lastCover.exe : undefined });
 }
 
-// ---- "Save what Familiar sees" ----------------------------------------------------------------
+// ---- "Save strip image" ----------------------------------------------------------------
 // The capture page crops the top-left 320x32 px of the game frame (around the strip when it is
 // locked) from the next frame; main checks the size and writes a PNG into %APPDATA%\Familiar.
 // Never the whole frame: the player looks at it before attaching it to a bug report.
@@ -1760,7 +1760,7 @@ function startDevServer() {
         return hub.action(a, TRUSTED) ?? true;
       }
       if (url === "/snap") return await snap(body || path.join(appDataDir(), "snap.png"));
-      if (url === "/capture-snapshot") return await captureSnapshot(); // e2e: the panel's "Save what Familiar sees"
+      if (url === "/capture-snapshot") return await captureSnapshot(); // e2e: the panel's "Save strip image"
       if (url === "/inject") {
         const ev = JSON.parse(body);
         return hub.injectAgentEvent(ev.agent ?? "claude", ev) ?? true;

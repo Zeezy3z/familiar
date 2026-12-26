@@ -5,7 +5,7 @@
 import { spawn } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import type * as acp from "@agentclientprotocol/sdk";
-import { killProcessTree, type ProcessSupervisor } from "../main/job-object";
+import { killProcessTree, ProcessJobObject, type ProcessSupervisor } from "../main/job-object";
 import { providerLabel } from "./providers";
 import {
   AgentBackend,
@@ -159,6 +159,13 @@ export class AcpBackend implements AgentBackend {
         env: safeEnv({ ...process.env, ...this.o.env }),
       });
       this.o.supervisor?.attach(child.pid);
+      // A shim can leave its agent running when taskkill is unavailable. The app-wide
+      // supervisor is shared, so give this shim its own nested job for shutdown.
+      const shimJob = shim ? new ProcessJobObject({ log: this.o.log }) : undefined;
+      if (shimJob) {
+        if (!shimJob.attach(child.pid)) shimJob.close();
+        child.once("exit", () => shimJob.close());
+      }
       const quiet = new StderrFilter();
       child.stderr.on("data", (d) => {
         for (const line of quiet.lines(String(d))) this.o.log(`[${this.o.id}:stderr] ${line}`);
@@ -169,7 +176,8 @@ export class AcpBackend implements AgentBackend {
         input: Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
         output: Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>,
         kill: () => {
-          killProcessTree(child);
+          if (shimJob?.active) shimJob.close();
+          else killProcessTree(child);
         },
       };
     }
